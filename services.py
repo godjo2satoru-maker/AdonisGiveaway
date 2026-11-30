@@ -18,7 +18,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
 )
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import (
@@ -27,6 +27,7 @@ from database import (
     AntiFraudEvent,
     AntiFraudSeverity,
     BotSetting,
+    Donation,
     DrawType,
     Giveaway,
     GiveawaySponsor,
@@ -54,12 +55,21 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "recheck_subs_before_draw": "1",
     "notify_winners_dm": "1",
     "notify_channel_results": "1",
-    "notify_referrer_bonus": "1",
 }
 
 
 def escape_html(value: str) -> str:
     return html.escape(value or "", quote=False)
+
+
+def extract_title_from_plain(plain_text: Optional[str]) -> str:
+    if not plain_text:
+        return "Розыгрыш"
+    for line in plain_text.splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            return cleaned[:64]
+    return "Розыгрыш"
 
 
 def get_zoneinfo(tz_name: str) -> ZoneInfo:
@@ -71,17 +81,25 @@ def get_zoneinfo(tz_name: str) -> ZoneInfo:
 
 def parse_local_datetime(text_value: str, tz_name: str) -> datetime:
     cleaned = text_value.strip()
-    formats = ("%d.%m.%Y %H:%M", "%Y-%m-%d %H:%M", "%d.%m.%y %H:%M")
+    formats = ("%d.%m.%Y %H:%M", "%Y-%m-%d %H:%M", "%d.%m.%y %H:%M", "%d.%m %H:%M")
     parsed: Optional[datetime] = None
+    used_fmt = ""
     for fmt in formats:
         try:
             parsed = datetime.strptime(cleaned, fmt)
+            used_fmt = fmt
             break
         except ValueError:
             continue
     if parsed is None:
-        raise ValueError("Формат даты: ДД.ММ.ГГГГ ЧЧ:ММ (например, 25.12.2026 18:00)")
-    local_dt = parsed.replace(tzinfo=get_zoneinfo(tz_name))
+        raise ValueError("Формат: ДД.ММ.ГГГГ ЧЧ:ММ (например, 17.12.2026 10:00 или 17.12 10:00)")
+    tz = get_zoneinfo(tz_name)
+    if used_fmt == "%d.%m %H:%M":
+        now_local = utcnow().astimezone(tz)
+        parsed = parsed.replace(year=now_local.year)
+        if parsed.replace(tzinfo=tz) <= now_local:
+            parsed = parsed.replace(year=now_local.year + 1)
+    local_dt = parsed.replace(tzinfo=tz)
     return local_dt.astimezone(ZoneInfo("UTC"))
 
 
@@ -127,23 +145,10 @@ def parse_start_payload(payload: Optional[str]) -> tuple[Optional[str], Optional
     return None, None
 
 
-def build_giveaway_post_text(
-    giveaway: Giveaway,
-    tz_name: str,
-    participants_count: Optional[int] = None,
-) -> str:
-    lines = [f"🎉 <b>{escape_html(giveaway.title)}</b>"]
+def get_giveaway_post_html(giveaway: Giveaway) -> str:
     if giveaway.description:
-        lines.append(f"\n{escape_html(giveaway.description)}")
-    if giveaway.prizes_text:
-        lines.append(f"\n🎁 <b>Призы:</b>\n{escape_html(giveaway.prizes_text)}")
-    lines.append(f"\n🏆 <b>Победителей:</b> {giveaway.winners_count}")
-    lines.append(f"⏰ <b>Итоги:</b> {format_local_datetime(giveaway.ends_at, tz_name)} ({escape_html(tz_name)})")
-    if participants_count is not None:
-        lines.append(f"👥 <b>Участников:</b> {participants_count}")
-    if giveaway.referral_enabled:
-        lines.append(f"🔗 <b>Реферальный бонус:</b> +{giveaway.referral_bonus_chances} шанс(а) за друга")
-    return "\n".join(lines)
+        return giveaway.description
+    return f"🎉 <b>{escape_html(giveaway.title)}</b>"
 
 
 class SettingsService:
@@ -250,22 +255,156 @@ class AdminService:
         return True, "Администратор удалён."
 
 
+class UserService:
+    @staticmethod
+    async def list_users(
+        session: AsyncSession,
+        limit: int = 8,
+        offset: int = 0,
+        search_query: Optional[str] = None,
+    ) -> tuple[list[User], int]:
+        filters = []
+        if search_query:
+            q = search_query.strip().lstrip("@")
+            if q.isdigit():
+                filters.append(User.id == int(q))
+            else:
+                pattern = f"%{q}%"
+                filters.append(
+                    or_(
+                        User.username.ilike(pattern),
+                        User.first_name.ilike(pattern),
+                        User.last_name.ilike(pattern),
+                    )
+                )
+
+        count_stmt = select(func.count(User.id))
+        list_stmt = select(User).order_by(User.last_activity_at.desc()).limit(limit).offset(offset)
+        if filters:
+            count_stmt = count_stmt.where(*filters)
+            list_stmt = list_stmt.where(*filters)
+
+        total = await session.scalar(count_stmt) or 0
+        items = list((await session.execute(list_stmt)).scalars().all())
+        return items, total
+
+    @staticmethod
+    async def get_user_profile(session: AsyncSession, user_id: int) -> Optional[dict[str, object]]:
+        user = await session.get(User, user_id)
+        if user is None:
+            return None
+
+        joined_cnt = await session.scalar(
+            select(func.count(Participant.id)).where(Participant.user_id == user_id)
+        ) or 0
+        wins_cnt = await session.scalar(
+            select(func.count(Winner.id)).where(
+                Winner.user_id == user_id,
+                Winner.status == WinnerStatus.ACTIVE,
+            )
+        ) or 0
+        refs_cnt = await session.scalar(
+            select(func.count(Referral.id)).where(
+                Referral.referrer_id == user_id,
+                Referral.status == ReferralStatus.CONFIRMED,
+            )
+        ) or 0
+        stars_sum = await session.scalar(
+            select(func.coalesce(func.sum(Donation.amount), 0)).where(Donation.user_id == user_id)
+        ) or 0
+        donations_cnt = await session.scalar(
+            select(func.count(Donation.id)).where(Donation.user_id == user_id)
+        ) or 0
+
+        return {
+            "user": user,
+            "joined_cnt": joined_cnt,
+            "wins_cnt": wins_cnt,
+            "refs_cnt": refs_cnt,
+            "stars_sum": int(stars_sum),
+            "donations_cnt": donations_cnt,
+        }
+
+    @staticmethod
+    async def toggle_ban(session: AsyncSession, user_id: int) -> tuple[bool, str]:
+        if user_id in settings.superadmin_ids:
+            return False, "Нельзя забанить суперадминистратора."
+        user = await session.get(User, user_id)
+        if user is None:
+            return False, "Пользователь не найден."
+        user.is_banned = not user.is_banned
+        await session.flush()
+        return True, "Пользователь заблокирован." if user.is_banned else "Пользователь разблокирован."
+
+
+class DonationService:
+    @staticmethod
+    async def record_donation(
+        session: AsyncSession,
+        user_id: int,
+        amount: int,
+        currency: str = "XTR",
+        charge_id: Optional[str] = None,
+        payload: Optional[str] = None,
+    ) -> Donation:
+        donation = Donation(
+            user_id=user_id,
+            amount=amount,
+            currency=currency,
+            telegram_payment_charge_id=charge_id,
+            payload=payload,
+        )
+        session.add(donation)
+        await session.flush()
+        return donation
+
+    @staticmethod
+    async def get_summary(session: AsyncSession, limit: int = 10) -> dict[str, object]:
+        total_stars = await session.scalar(
+            select(func.coalesce(func.sum(Donation.amount), 0))
+        ) or 0
+        total_count = await session.scalar(select(func.count(Donation.id))) or 0
+        unique_donors = await session.scalar(
+            select(func.count(func.distinct(Donation.user_id)))
+        ) or 0
+
+        recent_stmt = (
+            select(Donation, User)
+            .outerjoin(User, Donation.user_id == User.id)
+            .order_by(Donation.created_at.desc())
+            .limit(limit)
+        )
+        recent = [(r[0], r[1]) for r in (await session.execute(recent_stmt)).all()]
+
+        top_stmt = (
+            select(Donation.user_id, func.sum(Donation.amount).label("total"), User)
+            .outerjoin(User, Donation.user_id == User.id)
+            .group_by(Donation.user_id, User.id)
+            .order_by(desc("total"))
+            .limit(5)
+        )
+        top_donors = [(r[0], int(r[1]), r[2]) for r in (await session.execute(top_stmt)).all()]
+
+        return {
+            "total_stars": int(total_stars),
+            "total_count": total_count,
+            "unique_donors": unique_donors,
+            "recent": recent,
+            "top_donors": top_donors,
+        }
+
+
 class GiveawayService:
     @staticmethod
-    async def create(
+    async def create_from_post(
         session: AsyncSession,
         created_by: int,
         title: str,
-        description: str,
-        prizes_text: str,
+        post_html: str,
         winners_count: int,
         ends_at: datetime,
         media_file_id: Optional[str] = None,
         media_type: MediaType = MediaType.NONE,
-        auto_draw: bool = True,
-        referral_enabled: bool = True,
-        referral_bonus_chances: int = 1,
-        max_referral_chances: Optional[int] = None,
         status: GiveawayStatus = GiveawayStatus.DRAFT,
     ) -> Giveaway:
         code = generate_public_code()
@@ -276,18 +415,18 @@ class GiveawayService:
 
         giveaway = Giveaway(
             public_code=code,
-            title=title.strip(),
-            description=description.strip(),
-            prizes_text=prizes_text.strip(),
+            title=title.strip() or "Розыгрыш",
+            description=post_html,
+            prizes_text="",
             media_file_id=media_file_id,
             media_type=media_type,
             winners_count=max(1, winners_count),
             status=status,
             ends_at=ensure_utc(ends_at),
-            auto_draw=auto_draw,
-            referral_enabled=referral_enabled,
-            referral_bonus_chances=max(1, referral_bonus_chances),
-            max_referral_chances=max_referral_chances,
+            auto_draw=True,
+            referral_enabled=False,
+            referral_bonus_chances=1,
+            max_referral_chances=None,
             created_by=created_by,
         )
         session.add(giveaway)
@@ -324,6 +463,27 @@ class GiveawayService:
         return items, total
 
     @staticmethod
+    async def _channel_markup(
+        bot: Bot,
+        session: AsyncSession,
+        giveaway: Giveaway,
+    ) -> Optional[InlineKeyboardMarkup]:
+        if giveaway.status != GiveawayStatus.ACTIVE:
+            return None
+        me = await bot.get_me()
+        participants_count = await session.scalar(
+            select(func.count(Participant.id)).where(
+                Participant.giveaway_id == giveaway.id,
+                Participant.is_disqualified.is_(False),
+            )
+        ) or 0
+        deep_link = build_deep_link(me.username or "", giveaway.public_code)
+        btn_label = f"🎉 Участвовать ({participants_count})" if participants_count > 0 else "🎉 Участвовать"
+        return InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text=btn_label, url=deep_link)]]
+        )
+
+    @staticmethod
     async def publish_to_channel(
         bot: Bot,
         session: AsyncSession,
@@ -339,94 +499,53 @@ class GiveawayService:
         try:
             bot_member = await bot.get_chat_member(chat.id, me.id)
             if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
-                return False, "Бот должен быть администратором в канале для публикации."
+                return False, "Добавьте бота администратором в канал для публикации."
         except Exception as exc:
             return False, f"Не удалось проверить права бота в канале: {exc}"
 
-        tz_name = await SettingsService.get(session, "timezone")
-        participants_count = await session.scalar(
-            select(func.count(Participant.id)).where(
-                Participant.giveaway_id == giveaway.id,
-                Participant.is_disqualified.is_(False),
-            )
-        ) or 0
-        post_text = build_giveaway_post_text(giveaway, tz_name, participants_count)
-        deep_link = build_deep_link(me.username or "", giveaway.public_code)
-        markup = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="🎉 Участвовать в розыгрыше", url=deep_link)]
-            ]
-        )
+        if giveaway.status == GiveawayStatus.DRAFT:
+            giveaway.status = GiveawayStatus.ACTIVE
+            await session.flush()
+
+        post_html = get_giveaway_post_html(giveaway)
+        markup = await GiveawayService._channel_markup(bot, session, giveaway)
 
         try:
             if giveaway.media_file_id and giveaway.media_type == MediaType.PHOTO:
-                sent = await bot.send_photo(chat.id, giveaway.media_file_id, caption=post_text, reply_markup=markup)
+                sent = await bot.send_photo(chat.id, giveaway.media_file_id, caption=post_html or None, reply_markup=markup)
             elif giveaway.media_file_id and giveaway.media_type == MediaType.VIDEO:
-                sent = await bot.send_video(chat.id, giveaway.media_file_id, caption=post_text, reply_markup=markup)
+                sent = await bot.send_video(chat.id, giveaway.media_file_id, caption=post_html or None, reply_markup=markup)
             elif giveaway.media_file_id and giveaway.media_type == MediaType.ANIMATION:
-                sent = await bot.send_animation(chat.id, giveaway.media_file_id, caption=post_text, reply_markup=markup)
+                sent = await bot.send_animation(chat.id, giveaway.media_file_id, caption=post_html or None, reply_markup=markup)
             else:
-                sent = await bot.send_message(chat.id, post_text, reply_markup=markup)
+                sent = await bot.send_message(chat.id, post_html, reply_markup=markup)
         except Exception as exc:
             return False, f"Ошибка публикации поста: {exc}"
 
         giveaway.publish_channel_id = chat.id
         giveaway.publish_message_id = sent.message_id
-        if giveaway.status == GiveawayStatus.DRAFT:
-            giveaway.status = GiveawayStatus.ACTIVE
         await session.flush()
-        return True, f"Розыгрыш опубликован в канале «{escape_html(chat.title or str(chat.id))}»."
+        return True, f"Пост опубликован в канале «{escape_html(chat.title or str(chat.id))}»."
 
     @staticmethod
-    async def refresh_published_post(bot: Bot, session: AsyncSession, giveaway: Giveaway) -> bool:
+    async def refresh_published_button(bot: Bot, session: AsyncSession, giveaway: Giveaway) -> bool:
         if not giveaway.publish_channel_id or not giveaway.publish_message_id:
             return False
-        me = await bot.get_me()
-        tz_name = await SettingsService.get(session, "timezone")
-        participants_count = await session.scalar(
-            select(func.count(Participant.id)).where(
-                Participant.giveaway_id == giveaway.id,
-                Participant.is_disqualified.is_(False),
-            )
-        ) or 0
-        post_text = build_giveaway_post_text(giveaway, tz_name, participants_count)
-        if giveaway.status == GiveawayStatus.ACTIVE:
-            deep_link = build_deep_link(me.username or "", giveaway.public_code)
-            markup: Optional[InlineKeyboardMarkup] = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text="🎉 Участвовать в розыгрыше", url=deep_link)]
-                ]
-            )
-        else:
-            markup = None
-            if giveaway.status == GiveawayStatus.COMPLETED:
-                post_text += "\n\n🏁 <b>Розыгрыш завершён!</b>"
-            elif giveaway.status == GiveawayStatus.CANCELLED:
-                post_text += "\n\n🚫 <b>Розыгрыш отменён.</b>"
-
+        markup = await GiveawayService._channel_markup(bot, session, giveaway)
         try:
-            if giveaway.media_type != MediaType.NONE and giveaway.media_file_id:
-                await bot.edit_message_caption(
-                    chat_id=giveaway.publish_channel_id,
-                    message_id=giveaway.publish_message_id,
-                    caption=post_text,
-                    reply_markup=markup,
-                )
-            else:
-                await bot.edit_message_text(
-                    chat_id=giveaway.publish_channel_id,
-                    message_id=giveaway.publish_message_id,
-                    text=post_text,
-                    reply_markup=markup,
-                )
+            await bot.edit_message_reply_markup(
+                chat_id=giveaway.publish_channel_id,
+                message_id=giveaway.publish_message_id,
+                reply_markup=markup,
+            )
             return True
         except TelegramBadRequest as exc:
             if "message is not modified" in str(exc).lower():
                 return True
-            logger.warning("Failed to refresh post for giveaway %s: %s", giveaway.id, exc)
+            logger.warning("Failed to refresh button for giveaway %s: %s", giveaway.id, exc)
             return False
         except Exception as exc:
-            logger.warning("Failed to refresh post for giveaway %s: %s", giveaway.id, exc)
+            logger.warning("Failed to refresh button for giveaway %s: %s", giveaway.id, exc)
             return False
 
 
@@ -460,9 +579,9 @@ class SponsorService:
         try:
             member = await bot.get_chat_member(chat.id, me.id)
             if member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
-                return None, "Добавьте бота администратором в канал-спонсор, иначе проверка подписок не сработает."
+                return None, "Добавьте бота администратором в канал-спонсор."
         except Exception as exc:
-            return None, f"Бот не имеет доступа к каналу-спонсору: {exc}"
+            return None, f"Бот не имеет доступа к каналу: {exc}"
 
         existing = await session.scalar(
             select(GiveawaySponsor).where(
@@ -471,7 +590,7 @@ class SponsorService:
             )
         )
         if existing is not None:
-            return None, "Этот канал уже добавлен в спонсоры данного розыгрыша."
+            return None, "Этот канал уже добавлен в спонсоры."
 
         invite_link = custom_link
         if not invite_link:
@@ -481,8 +600,7 @@ class SponsorService:
                 invite_link = chat.invite_link
             else:
                 try:
-                    exported = await bot.export_chat_invite_link(chat.id)
-                    invite_link = exported
+                    invite_link = await bot.export_chat_invite_link(chat.id)
                 except Exception:
                     invite_link = None
 
@@ -549,12 +667,7 @@ class SubscriptionService:
                 if not is_sub:
                     missing.append(sponsor)
             except (TelegramBadRequest, TelegramForbiddenError) as exc:
-                logger.warning(
-                    "Subscription check failed for channel %s user %s: %s",
-                    sponsor.channel_id,
-                    user_id,
-                    exc,
-                )
+                logger.warning("Subscription check failed for %s user %s: %s", sponsor.channel_id, user_id, exc)
                 missing.append(sponsor)
             except TelegramRetryAfter as exc:
                 await asyncio.sleep(exc.retry_after)
@@ -603,14 +716,6 @@ class AntiFraudService:
         referred_id: int,
     ) -> tuple[bool, Optional[str]]:
         if referrer_id == referred_id:
-            await AntiFraudService.log_event(
-                session,
-                user_id=referred_id,
-                giveaway_id=giveaway_id,
-                event_type="self_referral_attempt",
-                severity=AntiFraudSeverity.MEDIUM,
-                action_taken="rejected",
-            )
             return False, "self_referral"
 
         existing = await session.scalar(
@@ -640,7 +745,7 @@ class AntiFraudService:
                     giveaway_id=giveaway_id,
                     event_type="referral_velocity_exceeded",
                     severity=AntiFraudSeverity.HIGH,
-                    details=f"Confirmed referrals in last hour: {recent_count} (limit {max_per_hour})",
+                    details=f"Confirmed in hour: {recent_count}",
                     action_taken="bonus_blocked",
                 )
                 return False, "velocity_limit"
@@ -655,7 +760,6 @@ class JoinResult:
     message: str
     participant: Optional[Participant] = None
     missing_sponsors: Optional[list[GiveawaySponsor]] = None
-    referrer_notified_id: Optional[int] = None
 
 
 class ParticipantService:
@@ -680,16 +784,16 @@ class ParticipantService:
         referrer_id: Optional[int] = None,
     ) -> JoinResult:
         if giveaway.status != GiveawayStatus.ACTIVE:
-            return JoinResult(False, False, "Этот розыгрыш сейчас неактивен.")
+            return JoinResult(False, False, "Этот розыгрыш уже неактивен.")
 
         if ensure_utc(giveaway.ends_at) <= utcnow():
-            return JoinResult(False, False, "Время приёма заявок в этом розыгрыше уже истекло.")
+            return JoinResult(False, False, "Время участия в розыгрыше уже истекло.")
 
         existing = await ParticipantService.get_participant(session, giveaway.id, user.id)
         if existing is not None:
             if existing.is_disqualified:
                 return JoinResult(False, True, "Вы дисквалифицированы из этого розыгрыша.", participant=existing)
-            return JoinResult(True, True, "Вы уже участвуете в этом розыгрыше!", participant=existing)
+            return JoinResult(True, True, "Вы уже участвуете!", participant=existing)
 
         all_sub, missing = await SubscriptionService.check_user_subscriptions(
             bot, session, giveaway.id, user.id
@@ -698,21 +802,21 @@ class ParticipantService:
             return JoinResult(
                 False,
                 False,
-                "Для участия подпишитесь на все каналы спонсоров и нажмите «Проверить подписку».",
+                "Подпишитесь на каналы спонсоров и нажмите «Проверить подписку».",
                 missing_sponsors=missing,
             )
 
-        valid_referrer_participant: Optional[Participant] = None
+        valid_ref: Optional[Participant] = None
         if giveaway.referral_enabled and referrer_id is not None and referrer_id != user.id:
-            ref_participant = await ParticipantService.get_participant(session, giveaway.id, referrer_id)
-            if ref_participant is not None and not ref_participant.is_disqualified:
-                valid_referrer_participant = ref_participant
+            ref_pt = await ParticipantService.get_participant(session, giveaway.id, referrer_id)
+            if ref_pt is not None and not ref_pt.is_disqualified:
+                valid_ref = ref_pt
 
         now = utcnow()
         participant = Participant(
             giveaway_id=giveaway.id,
             user_id=user.id,
-            invited_by_user_id=valid_referrer_participant.user_id if valid_referrer_participant else None,
+            invited_by_user_id=valid_ref.user_id if valid_ref else None,
             base_chances=1,
             bonus_chances=0,
             subscription_verified_at=now,
@@ -721,68 +825,41 @@ class ParticipantService:
         session.add(participant)
         await session.flush()
 
-        referrer_to_notify: Optional[int] = None
-        if valid_referrer_participant is not None:
+        if valid_ref is not None:
             allowed, reject_reason = await AntiFraudService.check_referral_allowed(
-                session, giveaway.id, valid_referrer_participant.user_id, user.id
+                session, giveaway.id, valid_ref.user_id, user.id
             )
             if allowed:
                 bonus = max(1, giveaway.referral_bonus_chances)
                 if giveaway.max_referral_chances is not None:
-                    remaining_cap = max(
-                        0, giveaway.max_referral_chances - valid_referrer_participant.bonus_chances
-                    )
-                    awarded = min(bonus, remaining_cap)
+                    awarded = min(bonus, max(0, giveaway.max_referral_chances - valid_ref.bonus_chances))
                 else:
                     awarded = bonus
-
-                valid_referrer_participant.bonus_chances += awarded
+                valid_ref.bonus_chances += awarded
                 session.add(
                     Referral(
                         giveaway_id=giveaway.id,
-                        referrer_id=valid_referrer_participant.user_id,
+                        referrer_id=valid_ref.user_id,
                         referred_id=user.id,
                         status=ReferralStatus.CONFIRMED,
                         chances_awarded=awarded,
                         confirmed_at=now,
                     )
                 )
-                if awarded > 0:
-                    referrer_to_notify = valid_referrer_participant.user_id
-            else:
-                if reject_reason != "self_referral" and reject_reason != "duplicate_referral":
-                    session.add(
-                        Referral(
-                            giveaway_id=giveaway.id,
-                            referrer_id=valid_referrer_participant.user_id,
-                            referred_id=user.id,
-                            status=ReferralStatus.REJECTED,
-                            chances_awarded=0,
-                            rejection_reason=reject_reason,
-                        )
+            elif reject_reason not in ("self_referral", "duplicate_referral"):
+                session.add(
+                    Referral(
+                        giveaway_id=giveaway.id,
+                        referrer_id=valid_ref.user_id,
+                        referred_id=user.id,
+                        status=ReferralStatus.REJECTED,
+                        chances_awarded=0,
+                        rejection_reason=reject_reason,
                     )
+                )
             await session.flush()
 
-        if referrer_to_notify is not None:
-            if await SettingsService.get_bool(session, "notify_referrer_bonus"):
-                await NotificationService.send_user_message(
-                    bot,
-                    session,
-                    referrer_to_notify,
-                    f"🔗 По вашей ссылке в розыгрыше <b>{escape_html(giveaway.title)}</b> "
-                    f"зарегистрировался новый участник!\n"
-                    f"Ваши текущие шансы: <b>{valid_referrer_participant.total_chances}</b>.",
-                    giveaway_id=giveaway.id,
-                    notification_type="referral_bonus",
-                )
-
-        return JoinResult(
-            True,
-            False,
-            "Поздравляем! Вы успешно зарегистрированы в розыгрыше.",
-            participant=participant,
-            referrer_notified_id=referrer_to_notify,
-        )
+        return JoinResult(True, False, "✅ Вы успешно участвуете в розыгрыше!", participant=participant)
 
     @staticmethod
     async def list_participants(
@@ -897,6 +974,25 @@ class NotificationService:
             return False
 
     @staticmethod
+    async def notify_admins_donation(
+        bot: Bot,
+        session: AsyncSession,
+        donor: User,
+        amount: int,
+    ) -> None:
+        admins = await AdminService.list_admins(session)
+        msg = (
+            f"⭐ <b>Новый донат!</b>\n\n"
+            f"От: {format_user_label(donor, donor.id)}\n"
+            f"Сумма: <b>{amount} ⭐</b>"
+        )
+        for admin, _ in admins:
+            await NotificationService.send_user_message(
+                bot, session, admin.user_id, msg, notification_type="admin_donation"
+            )
+            await asyncio.sleep(0.05)
+
+    @staticmethod
     async def notify_draw_results(
         bot: Bot,
         session: AsyncSession,
@@ -915,12 +1011,10 @@ class NotificationService:
             if notify_dm:
                 dm_text = (
                     f"🏆 <b>Поздравляем! Вы победили в розыгрыше!</b>\n\n"
-                    f"🎯 <b>Розыгрыш:</b> {escape_html(giveaway.title)}\n"
-                    f"🥇 <b>Место:</b> #{win.position}\n"
+                    f"🎯 {escape_html(giveaway.title)}\n"
+                    f"🥇 Место: <b>#{win.position}</b>\n\n"
+                    f"Организатор скоро свяжется с вами."
                 )
-                if giveaway.prizes_text:
-                    dm_text += f"🎁 <b>Призы:</b>\n{escape_html(giveaway.prizes_text)}\n"
-                dm_text += "\nОжидайте связи от организатора для получения приза."
                 sent = await NotificationService.send_user_message(
                     bot,
                     session,
@@ -935,14 +1029,14 @@ class NotificationService:
 
         if notify_channel and giveaway.publish_channel_id:
             header = (
-                f"🔄 <b>Повторные итоги розыгрыша «{escape_html(giveaway.title)}»</b>"
+                f"🔄 <b>Повторные итоги розыгрыша</b>"
                 if is_reroll
-                else f"🏆 <b>Итоги розыгрыша «{escape_html(giveaway.title)}»</b>"
+                else f"🏆 <b>Итоги розыгрыша</b>"
             )
             if winner_lines:
                 channel_text = f"{header}\n\n<b>Победители:</b>\n" + "\n".join(winner_lines)
             else:
-                channel_text = f"{header}\n\nК сожалению, подходящих участников не нашлось."
+                channel_text = f"{header}\n\nПодходящих участников не нашлось."
             await NotificationService.send_user_message(
                 bot,
                 session,
@@ -952,17 +1046,14 @@ class NotificationService:
                 notification_type="channel_results",
             )
 
-        await GiveawayService.refresh_published_post(bot, session, giveaway)
+        await GiveawayService.refresh_published_button(bot, session, giveaway)
 
         admins = await AdminService.list_admins(session)
         summary = (
-            f"{'🔄 Реролл' if is_reroll else '🏁 Завершён'} розыгрыш "
-            f"<b>{escape_html(giveaway.title)}</b> (ID {giveaway.id}).\n"
+            f"{'🔄 Реролл' if is_reroll else '🏁 Итоги'}: "
+            f"<b>{escape_html(giveaway.title)}</b>\n"
         )
-        if winner_lines:
-            summary += "\n<b>Победители:</b>\n" + "\n".join(winner_lines)
-        else:
-            summary += "\nПобедители не выбраны (нет подходящих участников)."
+        summary += "\n" + "\n".join(winner_lines) if winner_lines else "\nПобедители не выбраны."
 
         for admin, _ in admins:
             await NotificationService.send_user_message(
@@ -1016,7 +1107,7 @@ class WinnerService:
         reroll_winner_id: Optional[int] = None,
     ) -> list[Winner]:
         if giveaway.status == GiveawayStatus.DRAWING:
-            raise ValueError("Выбор победителей для этого розыгрыша уже выполняется.")
+            raise ValueError("Выбор победителей уже выполняется.")
 
         prev_status = giveaway.status
         giveaway.status = GiveawayStatus.DRAWING
@@ -1032,7 +1123,7 @@ class WinnerService:
             if reroll_winner_id is not None:
                 target = await session.get(Winner, reroll_winner_id)
                 if target is None or target.giveaway_id != giveaway.id:
-                    raise ValueError("Указанный победитель не найден.")
+                    raise ValueError("Победитель не найден.")
                 target.status = WinnerStatus.REROLLED
                 positions = [target.position]
             elif draw_type == DrawType.REROLL:
@@ -1055,7 +1146,7 @@ class WinnerService:
                     )
                 ) or 0
                 if active_count > 0:
-                    raise ValueError("Победители уже выбраны. Используйте повторный розыгрыш (реролл).")
+                    raise ValueError("Победители уже выбраны. Используйте реролл.")
                 positions = list(range(1, giveaway.winners_count + 1))
 
             excluded_ids = set(
@@ -1098,7 +1189,7 @@ class WinnerService:
                                 giveaway_id=giveaway.id,
                                 event_type="unsubscribed_before_draw",
                                 severity=AntiFraudSeverity.MEDIUM,
-                                details="Кандидат отписался от спонсоров до подведения итогов",
+                                details="Отписался от спонсоров до итогов",
                                 action_taken="skipped_in_draw",
                             )
                             continue
@@ -1136,6 +1227,9 @@ class StatisticsService:
     async def get_global_stats(session: AsyncSession) -> dict[str, int]:
         return {
             "users_total": await session.scalar(select(func.count(User.id))) or 0,
+            "users_banned": await session.scalar(
+                select(func.count(User.id)).where(User.is_banned.is_(True))
+            ) or 0,
             "users_blocked": await session.scalar(
                 select(func.count(User.id)).where(User.is_bot_blocked.is_(True))
             ) or 0,
@@ -1149,28 +1243,15 @@ class StatisticsService:
                 select(func.count(Giveaway.id)).where(Giveaway.status == GiveawayStatus.COMPLETED)
             ) or 0,
             "participants_total": await session.scalar(select(func.count(Participant.id))) or 0,
-            "referrals_confirmed": await session.scalar(
-                select(func.count(Referral.id)).where(Referral.status == ReferralStatus.CONFIRMED)
-            ) or 0,
-            "antifraud_events": await session.scalar(select(func.count(AntiFraudEvent.id))) or 0,
+            "stars_total": int(
+                await session.scalar(select(func.coalesce(func.sum(Donation.amount), 0))) or 0
+            ),
         }
 
     @staticmethod
-    async def get_giveaway_stats(session: AsyncSession, giveaway_id: int) -> dict[str, object]:
+    async def get_giveaway_counts(session: AsyncSession, giveaway_id: int) -> dict[str, int]:
         participants_active = await session.scalar(
             select(func.count(Participant.id)).where(
-                Participant.giveaway_id == giveaway_id,
-                Participant.is_disqualified.is_(False),
-            )
-        ) or 0
-        participants_disq = await session.scalar(
-            select(func.count(Participant.id)).where(
-                Participant.giveaway_id == giveaway_id,
-                Participant.is_disqualified.is_(True),
-            )
-        ) or 0
-        total_chances = await session.scalar(
-            select(func.coalesce(func.sum(Participant.base_chances + Participant.bonus_chances), 0)).where(
                 Participant.giveaway_id == giveaway_id,
                 Participant.is_disqualified.is_(False),
             )
@@ -1187,49 +1268,10 @@ class StatisticsService:
                 Referral.status == ReferralStatus.CONFIRMED,
             )
         ) or 0
-        refs_rejected = await session.scalar(
-            select(func.count(Referral.id)).where(
-                Referral.giveaway_id == giveaway_id,
-                Referral.status == ReferralStatus.REJECTED,
-            )
-        ) or 0
-        antifraud_count = await session.scalar(
-            select(func.count(AntiFraudEvent.id)).where(AntiFraudEvent.giveaway_id == giveaway_id)
-        ) or 0
-        winners_active = await session.scalar(
-            select(func.count(Winner.id)).where(
-                Winner.giveaway_id == giveaway_id,
-                Winner.status == WinnerStatus.ACTIVE,
-            )
-        ) or 0
-
-        top_refs_stmt = (
-            select(
-                Referral.referrer_id,
-                func.count(Referral.id).label("cnt"),
-                User,
-            )
-            .outerjoin(User, Referral.referrer_id == User.id)
-            .where(
-                Referral.giveaway_id == giveaway_id,
-                Referral.status == ReferralStatus.CONFIRMED,
-            )
-            .group_by(Referral.referrer_id, User.id)
-            .order_by(desc("cnt"))
-            .limit(5)
-        )
-        top_referrers = [(row[0], row[1], row[2]) for row in (await session.execute(top_refs_stmt)).all()]
-
         return {
-            "participants_active": participants_active,
-            "participants_disq": participants_disq,
-            "total_chances": int(total_chances),
-            "sponsors_count": sponsors_count,
-            "refs_confirmed": refs_confirmed,
-            "refs_rejected": refs_rejected,
-            "antifraud_count": antifraud_count,
-            "winners_active": winners_active,
-            "top_referrers": top_referrers,
+            "participants": participants_active,
+            "sponsors": sponsors_count,
+            "referrals": refs_confirmed,
         }
 
 
