@@ -4,6 +4,8 @@ import enum
 import gzip
 import json
 import logging
+import secrets
+import ssl
 import sys
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
@@ -26,6 +28,7 @@ from sqlalchemy import (
     UniqueConstraint,
     delete,
     event,
+    inspect,
     select,
     text,
 )
@@ -77,6 +80,8 @@ class Settings(BaseSettings):
         url = (value or "").strip()
         if not url:
             return "sqlite+aiosqlite:///./data/bot.db"
+        if url.startswith("sqlite:///") and not url.startswith("sqlite+aiosqlite:///"):
+            return url.replace("sqlite:///", "sqlite+aiosqlite:///", 1)
         if url.startswith("postgres://"):
             return url.replace("postgres://", "postgresql+asyncpg://", 1)
         if url.startswith("postgresql://"):
@@ -88,7 +93,8 @@ class Settings(BaseSettings):
     @property
     def superadmin_ids(self) -> set[int]:
         result: set[int] = set()
-        for part in self.superadmin_ids_raw.split(","):
+        raw = self.superadmin_ids_raw.replace(";", ",").replace(" ", ",")
+        for part in raw.split(","):
             cleaned = part.strip()
             if cleaned.isdigit():
                 result.add(int(cleaned))
@@ -100,6 +106,7 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+logger = logging.getLogger(__name__)
 
 
 def setup_logging(level: str = "INFO") -> None:
@@ -259,6 +266,17 @@ class Admin(Base):
     )
 
 
+class BotChannel(Base, TimestampMixin):
+    __tablename__ = "bot_channels"
+
+    channel_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    username: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    invite_link: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    added_by: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    bot_is_admin: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
 class Giveaway(Base, TimestampMixin):
     __tablename__ = "giveaways"
     __table_args__ = (
@@ -267,6 +285,11 @@ class Giveaway(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     public_code: Mapped[str] = mapped_column(String(16), unique=True, index=True, nullable=False)
+    post_code: Mapped[Optional[str]] = mapped_column(String(32), unique=True, index=True, nullable=True)
+    sponsor_invite_token: Mapped[Optional[str]] = mapped_column(String(32), unique=True, index=True, nullable=True)
+    sponsor_invite_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    sponsor_auto_approve: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    button_text: Mapped[str] = mapped_column(String(64), default="💎 Принять участие", nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     prizes_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
@@ -298,6 +321,27 @@ class Giveaway(Base, TimestampMixin):
     )
 
 
+class GiveawayPublication(Base):
+    __tablename__ = "giveaway_publications"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    giveaway_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("giveaways.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    channel_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    channel_title: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    published_by: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        nullable=False,
+    )
+
+
 class GiveawaySponsor(Base):
     __tablename__ = "giveaway_sponsors"
     __table_args__ = (
@@ -316,7 +360,35 @@ class GiveawaySponsor(Base):
     channel_title: Mapped[str] = mapped_column(String(255), nullable=False)
     invite_link: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    pending_approval: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    via_invite: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    added_by: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     position: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        nullable=False,
+    )
+
+
+class SponsorSession(Base):
+    __tablename__ = "sponsor_sessions"
+
+    user_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+        autoincrement=False,
+    )
+    giveaway_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("giveaways.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    pending_channel_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    pending_channel_title: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    pending_channel_username: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    pending_invite_link: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utcnow,
@@ -543,9 +615,6 @@ class Donation(Base):
     )
 
 
-VALID_ASYNCPG_SSL_MODES = {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
-
-
 def _prepare_sqlite_path(database_url: str) -> None:
     parsed = make_url(database_url)
     if parsed.database and parsed.database != ":memory:":
@@ -567,12 +636,26 @@ def _create_engine() -> AsyncEngine:
         if isinstance(raw_ssl, tuple):
             raw_ssl = raw_ssl[0] if raw_ssl else None
         query.pop("channel_binding", None)
-        if raw_ssl:
-            mode = str(raw_ssl).lower()
-            if mode != "disable":
-                connect_args["ssl"] = mode if mode in VALID_ASYNCPG_SSL_MODES else "require"
-        if url_obj.host and ("pooler" in url_obj.host or url_obj.port == 6543):
+        raw_pgbouncer = query.pop("pgbouncer", None)
+        query.pop("options", None)
+
+        host = (url_obj.host or "").lower()
+        mode = str(raw_ssl).lower() if raw_ssl else ""
+        needs_ssl = (
+            mode in {"require", "verify-ca", "verify-full", "prefer"}
+            or "neon.tech" in host
+            or "supabase.co" in host
+            or "supabase.com" in host
+        )
+        if mode != "disable" and needs_ssl:
+            ssl_ctx = ssl.create_default_context()
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_NONE
+            connect_args["ssl"] = ssl_ctx
+
+        if raw_pgbouncer or "pooler" in host or url_obj.port == 6543:
             connect_args["statement_cache_size"] = 0
+
         url_obj = url_obj.set(query=query)
         engine_kwargs["pool_pre_ping"] = True
         engine_kwargs["pool_size"] = 10
@@ -603,10 +686,83 @@ async_session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
 )
 
 
+def _sql_column_type(column: Any, is_sqlite: bool) -> str:
+    col_type = column.type
+    if isinstance(col_type, Boolean):
+        return "INTEGER" if is_sqlite else "BOOLEAN"
+    if isinstance(col_type, BigInteger):
+        return "INTEGER" if is_sqlite else "BIGINT"
+    if isinstance(col_type, Integer):
+        return "INTEGER"
+    if isinstance(col_type, DateTime):
+        return "DATETIME" if is_sqlite else "TIMESTAMPTZ"
+    if isinstance(col_type, Text):
+        return "TEXT"
+    if isinstance(col_type, String):
+        length = col_type.length or 255
+        return f"VARCHAR({length})"
+    return "TEXT"
+
+
+def _sql_column_default(column: Any, is_sqlite: bool) -> str:
+    if column.default is None or callable(column.default.arg):
+        return ""
+    val = column.default.arg
+    if isinstance(val, bool):
+        if is_sqlite:
+            return f" DEFAULT {1 if val else 0}"
+        return f" DEFAULT {'TRUE' if val else 'FALSE'}"
+    if isinstance(val, (int, float)):
+        return f" DEFAULT {val}"
+    if isinstance(val, str):
+        safe = val.replace("'", "''")
+        return f" DEFAULT '{safe}'"
+    return ""
+
+
+def _sync_ensure_missing_columns(sync_conn: Any) -> None:
+    insp = inspect(sync_conn)
+    existing_tables = set(insp.get_table_names())
+    is_sqlite = sync_conn.dialect.name == "sqlite"
+
+    for table in Base.metadata.sorted_tables:
+        if table.name not in existing_tables:
+            continue
+        existing_cols = {c["name"] for c in insp.get_columns(table.name)}
+        for col in table.columns:
+            if col.name in existing_cols:
+                continue
+            col_sql = _sql_column_type(col, is_sqlite)
+            default_sql = _sql_column_default(col, is_sqlite)
+            stmt = f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col_sql}{default_sql}'
+            sync_conn.execute(text(stmt))
+            logger.info("Auto-migrated missing column %s.%s", table.name, col.name)
+
+
+async def _backfill_giveaway_codes() -> None:
+    async with async_session_factory() as session:
+        rows = (await session.execute(select(Giveaway))).scalars().all()
+        changed = False
+        for gw in rows:
+            if not gw.post_code:
+                gw.post_code = f"postlot{secrets.randbelow(900000) + 100000}lb{secrets.randbelow(900000) + 100000}"
+                changed = True
+            if not gw.sponsor_invite_token:
+                gw.sponsor_invite_token = secrets.token_urlsafe(8)
+                changed = True
+            if not gw.button_text:
+                gw.button_text = "💎 Принять участие"
+                changed = True
+        if changed:
+            await session.commit()
+
+
 async def init_db() -> None:
     Path("data").mkdir(parents=True, exist_ok=True)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_sync_ensure_missing_columns)
+    await _backfill_giveaway_codes()
 
 
 async def close_db() -> None:
@@ -639,13 +795,17 @@ async def sync_superadmins(session: Optional[AsyncSession] = None) -> None:
             await new_session.commit()
 
 
-BACKUP_SCHEMA_VERSION = 1
+BACKUP_SCHEMA_VERSION = 2
+SUPPORTED_BACKUP_VERSIONS = {1, 2}
 
 BACKUP_MODELS: list[tuple[str, type[Base]]] = [
     ("users", User),
     ("admins", Admin),
+    ("bot_channels", BotChannel),
     ("giveaways", Giveaway),
+    ("giveaway_publications", GiveawayPublication),
     ("giveaway_sponsors", GiveawaySponsor),
+    ("sponsor_sessions", SponsorSession),
     ("participants", Participant),
     ("referrals", Referral),
     ("winners", Winner),
@@ -657,6 +817,7 @@ BACKUP_MODELS: list[tuple[str, type[Base]]] = [
 
 AUTOINCREMENT_TABLES: tuple[str, ...] = (
     "giveaways",
+    "giveaway_publications",
     "giveaway_sponsors",
     "participants",
     "referrals",
@@ -746,14 +907,13 @@ def parse_backup_bytes(raw_bytes: bytes) -> tuple[dict[str, Any], dict[str, int]
         raise ValueError("Неверная структура файла бэкапа.")
 
     version = payload.get("schema_version")
-    if version != BACKUP_SCHEMA_VERSION:
+    if version not in SUPPORTED_BACKUP_VERSIONS:
         raise ValueError(f"Неподдерживаемая версия бэкапа: {version}.")
 
     tables = payload.get("tables")
     if not isinstance(tables, dict):
         raise ValueError("Отсутствует раздел tables в файле бэкапа.")
 
-    known_names = {name for name, _ in BACKUP_MODELS}
     counts: dict[str, int] = {}
     for table_name, model in BACKUP_MODELS:
         rows = tables.get(table_name, [])
@@ -765,10 +925,6 @@ def parse_backup_bytes(raw_bytes: bytes) -> tuple[dict[str, Any], dict[str, int]
             _deserialize_row(model, row)
         counts[table_name] = len(rows)
 
-    unknown = set(tables.keys()) - known_names
-    if unknown:
-        raise ValueError(f"Неизвестные таблицы в бэкапе: {', '.join(sorted(unknown))}.")
-
     return payload, counts
 
 
@@ -776,27 +932,41 @@ async def restore_database_backup(session: AsyncSession, payload: dict[str, Any]
     tables: dict[str, list[dict[str, Any]]] = payload["tables"]
     restored_counts: dict[str, int] = {}
 
-    for _, model in reversed(BACKUP_MODELS):
-        await session.execute(delete(model))
-    await session.flush()
+    if settings.is_sqlite:
+        await session.execute(text("PRAGMA foreign_keys=OFF"))
 
-    for table_name, model in BACKUP_MODELS:
-        rows = tables.get(table_name, [])
-        for raw_row in rows:
-            parsed = _deserialize_row(model, raw_row)
-            session.add(model(**parsed))
-        restored_counts[table_name] = len(rows)
+    try:
+        for _, model in reversed(BACKUP_MODELS):
+            await session.execute(delete(model))
         await session.flush()
 
-    if not settings.is_sqlite:
-        for table_name in AUTOINCREMENT_TABLES:
-            await session.execute(
-                text(
-                    f"SELECT setval(pg_get_serial_sequence('{table_name}', 'id'), "
-                    f"COALESCE((SELECT MAX(id) FROM {table_name}), 1), "
-                    f"(SELECT MAX(id) FROM {table_name}) IS NOT NULL)"
+        for table_name, model in BACKUP_MODELS:
+            rows = tables.get(table_name, [])
+            for raw_row in rows:
+                parsed = _deserialize_row(model, raw_row)
+                if table_name == "giveaways":
+                    if not parsed.get("post_code"):
+                        parsed["post_code"] = (
+                            f"postlot{secrets.randbelow(900000) + 100000}lb{secrets.randbelow(900000) + 100000}"
+                        )
+                    if not parsed.get("sponsor_invite_token"):
+                        parsed["sponsor_invite_token"] = secrets.token_urlsafe(8)
+                session.add(model(**parsed))
+            restored_counts[table_name] = len(rows)
+            await session.flush()
+
+        if not settings.is_sqlite:
+            for table_name in AUTOINCREMENT_TABLES:
+                await session.execute(
+                    text(
+                        f"SELECT setval(pg_get_serial_sequence('{table_name}', 'id'), "
+                        f"COALESCE((SELECT MAX(id) FROM {table_name}), 1), "
+                        f"(SELECT MAX(id) FROM {table_name}) IS NOT NULL)"
+                    )
                 )
-            )
+    finally:
+        if settings.is_sqlite:
+            await session.execute(text("PRAGMA foreign_keys=ON"))
 
     await sync_superadmins(session)
     return restored_counts
