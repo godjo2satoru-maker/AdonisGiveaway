@@ -3,34 +3,43 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import time
 from collections import defaultdict
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
+from urllib.parse import quote
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
+from aiogram.enums import ChatMemberStatus, ChatType, ParseMode
 from aiogram.exceptions import (
+    TelegramAPIError,
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramRetryAfter,
 )
-from aiogram.filters import BaseFilter, Command, CommandObject, CommandStart
+from aiogram.filters import BaseFilter, Command, CommandObject, CommandStart, StateFilter
 from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
+    BotCommand,
     BufferedInputFile,
     CallbackQuery,
+    ChatMemberUpdated,
     ErrorEvent,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
+    KeyboardButtonRequestChat,
     LabeledPrice,
     Message,
     PreCheckoutQuery,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     TelegramObject,
     Update,
 )
@@ -62,6 +71,7 @@ from database import (
 )
 from services import (
     AdminService,
+    ChannelService,
     DonationService,
     GiveawayService,
     NotificationService,
@@ -73,13 +83,18 @@ from services import (
     UserService,
     WinnerService,
     build_deep_link,
+    build_sponsor_invite_link,
     escape_html,
     extract_title_from_plain,
     format_local_datetime,
     format_user_label,
+    get_bot_username,
     get_giveaway_post_html,
+    is_user_chat_admin,
+    parse_channel_input,
     parse_local_datetime,
     parse_start_payload,
+    resolve_channel,
 )
 
 logger = logging.getLogger(__name__)
@@ -201,6 +216,8 @@ class ThrottlingMiddleware(BaseMiddleware):
                     pass
                 return None
             self._last_cb[user_id] = now
+            if len(self._last_cb) > 5000:
+                self._last_cb.clear()
 
         async with self._locks[user_id]:
             return await handler(event, data)
@@ -221,13 +238,26 @@ class PublishState(StatesGroup):
     channel = State()
 
 
+class PostLotState(StatesGroup):
+    channel = State()
+
+
 class SponsorState(StatesGroup):
+    channel = State()
+
+
+class SponsorOnboardingState(StatesGroup):
     channel = State()
 
 
 class UserManageState(StatesGroup):
     search = State()
     direct_message = State()
+
+
+class BroadcastState(StatesGroup):
+    post = State()
+    confirm = State()
 
 
 class DonateState(StatesGroup):
@@ -263,10 +293,22 @@ class AdminGwCB(CallbackData, prefix="ag"):
     extra: str = ""
 
 
+class PostLotCB(CallbackData, prefix="pl"):
+    action: str
+    gw_id: int
+    ch_id: int = 0
+
+
 class SponsorCB(CallbackData, prefix="sp"):
     action: str
     gw_id: int
     sp_id: int = 0
+
+
+class SponsorInvCB(CallbackData, prefix="si"):
+    action: str
+    gw_id: int = 0
+    ch_id: int = 0
 
 
 class ParticipantCB(CallbackData, prefix="pt"):
@@ -329,15 +371,15 @@ async def safe_edit_or_send(
                     await msg.delete()
                 except Exception:
                     pass
-                await msg.answer(text_msg, reply_markup=reply_markup)
+                await msg.answer(text_msg, reply_markup=reply_markup, disable_web_page_preview=True)
             else:
                 try:
-                    await msg.edit_text(text_msg, reply_markup=reply_markup)
+                    await msg.edit_text(text_msg, reply_markup=reply_markup, disable_web_page_preview=True)
                 except TelegramBadRequest as exc:
                     if "message is not modified" not in str(exc).lower():
-                        await msg.answer(text_msg, reply_markup=reply_markup)
+                        await msg.answer(text_msg, reply_markup=reply_markup, disable_web_page_preview=True)
         return
-    await target.answer(text_msg, reply_markup=reply_markup)
+    await target.answer(text_msg, reply_markup=reply_markup, disable_web_page_preview=True)
 
 
 def cancel_kb(back_section: str = "home") -> InlineKeyboardMarkup:
@@ -348,26 +390,47 @@ def cancel_kb(back_section: str = "home") -> InlineKeyboardMarkup:
     )
 
 
+def channel_picker_reply_kb(request_id: int = 101) -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(
+                    text="📢 Выбрать мой канал",
+                    request_chat=KeyboardButtonRequestChat(request_id=request_id, chat_is_channel=True),
+                )
+            ],
+            [KeyboardButton(text="❌ Отмена")],
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+
+
 def admin_main_kb(is_superadmin: bool) -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(text="➕ Создать розыгрыш", callback_data=MenuCB(section="create").pack())],
+        [InlineKeyboardButton(text="➕ Новый розыгрыш", callback_data=MenuCB(section="create").pack())],
         [
-            InlineKeyboardButton(text="🎯 Розыгрыши", callback_data=MenuCB(section="giveaways", page=1).pack()),
+            InlineKeyboardButton(text="🎁 Розыгрыши", callback_data=MenuCB(section="giveaways", page=1).pack()),
             InlineKeyboardButton(text="👥 Пользователи", callback_data=UsersCB(action="list", page=1).pack()),
         ],
         [
             InlineKeyboardButton(text="⭐ Донаты", callback_data=MenuCB(section="donations").pack()),
-            InlineKeyboardButton(text="📊 Статистика", callback_data=MenuCB(section="stats").pack()),
+            InlineKeyboardButton(text="📢 Рассылка", callback_data=MenuCB(section="broadcast").pack()),
         ],
         [
+            InlineKeyboardButton(text="📊 Статистика", callback_data=MenuCB(section="stats").pack()),
             InlineKeyboardButton(text="⚙️ Настройки", callback_data=MenuCB(section="settings").pack()),
-            InlineKeyboardButton(text="🛡 Админы", callback_data=MenuCB(section="admins").pack()),
         ],
+        [
+            InlineKeyboardButton(text="🛡 Админы", callback_data=MenuCB(section="admins").pack()),
+            *(
+                [InlineKeyboardButton(text="💾 Бэкап БД", callback_data=BackupCB(action="menu").pack())]
+                if is_superadmin
+                else []
+            ),
+        ],
+        [InlineKeyboardButton(text="🏠 Меню пользователя", callback_data=MenuCB(section="user_home").pack())],
     ]
-    if is_superadmin:
-        rows.append(
-            [InlineKeyboardButton(text="💾 Бэкап БД", callback_data=BackupCB(action="menu").pack())]
-        )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -383,35 +446,67 @@ def user_giveaway_kb(
     if missing_sponsors:
         for idx, sp in enumerate(missing_sponsors, start=1):
             if sp.invite_link:
-                rows.append([InlineKeyboardButton(text=f"📢 {sp.channel_title}", url=sp.invite_link)])
+                rows.append([InlineKeyboardButton(text=f"📢 {sp.channel_title[:36]}", url=sp.invite_link)])
             elif sp.channel_username:
                 rows.append(
-                    [InlineKeyboardButton(text=f"📢 {sp.channel_title}", url=f"https://t.me/{sp.channel_username}")]
+                    [
+                        InlineKeyboardButton(
+                            text=f"📢 {sp.channel_title[:36]}",
+                            url=f"https://t.me/{sp.channel_username}",
+                        )
+                    ]
                 )
             else:
                 rows.append(
-                    [InlineKeyboardButton(text=f"📢 Канал #{idx}: {sp.channel_title}", callback_data=MenuCB(section="noop").pack())]
+                    [
+                        InlineKeyboardButton(
+                            text=f"📢 Канал #{idx}: {sp.channel_title[:30]}",
+                            callback_data=MenuCB(section="noop").pack(),
+                        )
+                    ]
                 )
 
     if giveaway.status == GiveawayStatus.ACTIVE:
         if not is_participant:
-            btn_text = "✅ Проверить подписку" if missing_sponsors else f"🎉 Участвовать ({participants_count})"
+            base = giveaway.button_text or "💎 Принять участие"
+            btn_text = "✅ Проверить подписки" if missing_sponsors else f"{base} ({participants_count})"
             rows.append(
-                [InlineKeyboardButton(text=btn_text, callback_data=UserGwCB(action="join", gw_id=giveaway.id, ref_id=ref_id).pack())]
+                [
+                    InlineKeyboardButton(
+                        text=btn_text,
+                        callback_data=UserGwCB(action="join", gw_id=giveaway.id, ref_id=ref_id).pack(),
+                    )
+                ]
             )
         else:
             rows.append(
-                [InlineKeyboardButton(text=f"✅ Вы участвуете ({participants_count})", callback_data=MenuCB(section="noop").pack())]
+                [
+                    InlineKeyboardButton(
+                        text=f"✅ Вы участвуете ({participants_count})",
+                        callback_data=MenuCB(section="noop").pack(),
+                    )
+                ]
             )
             if giveaway.referral_enabled:
                 rows.append(
-                    [InlineKeyboardButton(text="🔗 Пригласить друга (+шанс)", callback_data=UserGwCB(action="ref", gw_id=giveaway.id).pack())]
+                    [
+                        InlineKeyboardButton(
+                            text=f"🎯 Пригласить друга (+{giveaway.referral_bonus_chances})",
+                            callback_data=UserGwCB(action="ref", gw_id=giveaway.id).pack(),
+                        )
+                    ]
                 )
     elif giveaway.status == GiveawayStatus.COMPLETED:
         rows.append(
-            [InlineKeyboardButton(text="🏆 Посмотреть победителей", callback_data=UserGwCB(action="winners", gw_id=giveaway.id).pack())]
+            [
+                InlineKeyboardButton(
+                    text="🏆 Посмотреть победителей",
+                    callback_data=UserGwCB(action="winners", gw_id=giveaway.id).pack(),
+                )
+            ]
         )
 
+    rows.append([InlineKeyboardButton(text="🏠 Главная", callback_data=MenuCB(section="user_home").pack())])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -428,7 +523,7 @@ def donate_kb() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="⭐ 500", callback_data=DonateCB(action="pay", amount=500).pack()),
                 InlineKeyboardButton(text="⭐ 1000", callback_data=DonateCB(action="pay", amount=1000).pack()),
             ],
-            [InlineKeyboardButton(text="❌ Закрыть", callback_data=DonateCB(action="close").pack())],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data=DonateCB(action="close").pack())],
         ]
     )
 
@@ -437,6 +532,77 @@ router = Router(name="main_router")
 admin_router = Router(name="admin_router")
 admin_router.message.filter(AdminFilter())
 admin_router.callback_query.filter(AdminFilter())
+
+
+async def send_giveaway_preview_post(
+    message: Message,
+    bot: Bot,
+    session: AsyncSession,
+    giveaway: Giveaway,
+) -> None:
+    post_html = get_giveaway_post_html(giveaway)
+    markup = await GiveawayService.build_channel_markup(bot, session, giveaway, include_counter=False)
+    if giveaway.media_file_id and giveaway.media_type == MediaType.PHOTO:
+        await message.answer_photo(giveaway.media_file_id, caption=post_html or None, reply_markup=markup)
+    elif giveaway.media_file_id and giveaway.media_type == MediaType.VIDEO:
+        await message.answer_video(giveaway.media_file_id, caption=post_html or None, reply_markup=markup)
+    elif giveaway.media_file_id and giveaway.media_type == MediaType.ANIMATION:
+        await message.answer_animation(giveaway.media_file_id, caption=post_html or None, reply_markup=markup)
+    else:
+        await message.answer(post_html, reply_markup=markup, disable_web_page_preview=True)
+
+
+async def send_postlot_channel_picker(
+    target: Message | CallbackQuery,
+    bot: Bot,
+    session: AsyncSession,
+    giveaway: Giveaway,
+    user_id: int,
+) -> None:
+    channels = await ChannelService.list_channels_for_user(bot, session, user_id)
+    bot_uname = await get_bot_username(bot)
+    add_url = f"https://t.me/{bot_uname}?startchannel=true&admin=post_messages+edit_messages+invite_users"
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for ch in channels:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=ch.title[:40],
+                    callback_data=PostLotCB(action="pick", gw_id=giveaway.id, ch_id=ch.channel_id).pack(),
+                )
+            ]
+        )
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="📝 Ввести ссылку / ID канала",
+                callback_data=PostLotCB(action="manual", gw_id=giveaway.id).pack(),
+            )
+        ]
+    )
+    rows.append([InlineKeyboardButton(text="➕ Добавить бота в канал", url=add_url)])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🔄 Обновить список",
+                callback_data=PostLotCB(action="refresh", gw_id=giveaway.id).pack(),
+            ),
+            InlineKeyboardButton(
+                text="Отмена ❌",
+                callback_data=PostLotCB(action="cancel", gw_id=giveaway.id).pack(),
+            ),
+        ]
+    )
+
+    text_msg = "ℹ️ <b>В какой канал опубликовать розыгрыш?</b>"
+    if not channels:
+        text_msg += (
+            "\n\nЯ пока не вижу твоих каналов, где я администратор.\n"
+            "Добавь меня в свой канал кнопкой ниже или нажми <b>«📝 Ввести ссылку / ID канала»</b>."
+        )
+    await safe_edit_or_send(target, text_msg, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 async def send_user_giveaway_post(
@@ -493,7 +659,7 @@ async def send_user_giveaway_post(
         except Exception:
             pass
 
-    await msg_target.answer(post_html, reply_markup=markup)
+    await msg_target.answer(post_html, reply_markup=markup, disable_web_page_preview=True)
 
 
 async def render_user_home(
@@ -504,60 +670,689 @@ async def render_user_home(
     items, _ = await GiveawayService.list_by_statuses(session, [GiveawayStatus.ACTIVE], limit=10, offset=0)
     is_adm = await AdminService.is_admin(session, db_user.id)
 
-    lines = [f"Привет, <b>{escape_html(db_user.first_name)}</b>!"]
+    lines = [f"🎁 <b>Привет, {escape_html(db_user.first_name)}!</b>", "━━━━━━━━━━━━━━"]
     rows: list[list[InlineKeyboardButton]] = []
 
     if items:
-        lines.append("\n🎯 Активные розыгрыши:")
+        lines.append("Выбирай активный розыгрыш и участвуй:")
         for gw in items:
             rows.append(
-                [InlineKeyboardButton(text=f"🎁 {gw.title[:36]}", callback_data=UserGwCB(action="open", gw_id=gw.id).pack())]
+                [
+                    InlineKeyboardButton(
+                        text=f"💎 {gw.title[:38]}",
+                        callback_data=UserGwCB(action="open", gw_id=gw.id).pack(),
+                    )
+                ]
             )
     else:
-        lines.append("\nАктивных розыгрышей сейчас нет.")
+        lines.append("Активных розыгрышей сейчас нет. Заглядывай позже!")
 
-    rows.append([InlineKeyboardButton(text="⭐ Поддержать донатом", callback_data=DonateCB(action="menu").pack())])
+    rows.append(
+        [
+            InlineKeyboardButton(text="🎟 Мои участия", callback_data=MenuCB(section="user_my").pack()),
+            InlineKeyboardButton(text="⭐ Донат Stars", callback_data=DonateCB(action="menu").pack()),
+        ]
+    )
     if is_adm:
-        rows.append([InlineKeyboardButton(text="🛠 Админ-панель", callback_data=MenuCB(section="home").pack())])
+        rows.append([InlineKeyboardButton(text="⚙️ Админ-панель", callback_data=MenuCB(section="home").pack())])
 
     await safe_edit_or_send(target, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@router.my_chat_member()
+async def on_my_chat_member(
+    event: ChatMemberUpdated,
+    bot: Bot,
+    session: AsyncSession,
+) -> None:
+    if event.chat.type not in (ChatType.CHANNEL, ChatType.SUPERGROUP):
+        return
+
+    new_status = event.new_chat_member.status
+    actor = event.from_user
+
+    if new_status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+        await ChannelService.mark_bot_removed(session, event.chat.id)
+        return
+
+    resolved, _ = await resolve_channel(bot, event.chat.id)
+    title = resolved.title if resolved else (event.chat.title or str(event.chat.id))
+    username = resolved.username if resolved else event.chat.username
+    invite_link = resolved.invite_link if resolved else None
+
+    await ChannelService.upsert_channel(
+        session=session,
+        channel_id=event.chat.id,
+        title=title,
+        username=username,
+        invite_link=invite_link,
+        bot_is_admin=True,
+        added_by=actor.id if actor else None,
+    )
+
+    if actor is None or actor.is_bot:
+        return
+
+    sp_sess = await SponsorService.get_sponsor_session(session, actor.id)
+    if sp_sess is None:
+        return
+
+    gw = await GiveawayService.get_by_id(session, sp_sess.giveaway_id)
+    if gw is None or not gw.sponsor_invite_active or gw.status in (GiveawayStatus.COMPLETED, GiveawayStatus.CANCELLED):
+        await SponsorService.clear_sponsor_session(session, actor.id)
+        return
+
+    await SponsorService.save_sponsor_session(
+        session=session,
+        user_id=actor.id,
+        giveaway_id=gw.id,
+        channel_id=event.chat.id,
+        channel_title=title,
+        channel_username=username,
+        invite_link=invite_link,
+    )
+
+    ref_txt = f"@{escape_html(username)}" if username else (escape_html(invite_link) if invite_link else f"<code>{event.chat.id}</code>")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Подтвердить спонсорство", callback_data=SponsorInvCB(action="confirm", gw_id=gw.id).pack())],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data=SponsorInvCB(action="cancel", gw_id=gw.id).pack())],
+        ]
+    )
+    try:
+        await bot.send_message(
+            actor.id,
+            f"📢 <b>Канал найден!</b>\n"
+            "━━━━━━━━━━━━━━\n"
+            f"Канал: <b>{escape_html(title)}</b> ({ref_txt})\n"
+            f"Розыгрыш: <b>#{gw.id} {escape_html(gw.title)}</b>\n\n"
+            "Нажми кнопку ниже, чтобы подключить этот канал как спонсор:",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+    except TelegramAPIError:
+        pass
+
+
+@router.message(Command("cancel"))
+@router.message(F.text == "❌ Отмена")
+async def cmd_cancel(message: Message, state: FSMContext, session: AsyncSession) -> None:
+    await state.clear()
+    if message.from_user:
+        await SponsorService.clear_sponsor_session(session, message.from_user.id)
+    await message.answer("Действие отменено.", reply_markup=ReplyKeyboardRemove())
 
 
 @router.message(CommandStart())
 async def cmd_start(
     message: Message,
     command: CommandObject,
+    bot: Bot,
     session: AsyncSession,
     db_user: User,
     state: FSMContext,
 ) -> None:
     await state.clear()
-    code, ref_id = parse_start_payload(command.args)
-    if code:
-        giveaway = await GiveawayService.get_by_code(session, code)
+    parsed = parse_start_payload(command.args)
+
+    if parsed.kind == "sponsor" and parsed.sponsor_token:
+        gw = await GiveawayService.get_by_sponsor_token(session, parsed.sponsor_token)
+        if gw is None or not gw.sponsor_invite_active or gw.status in (GiveawayStatus.COMPLETED, GiveawayStatus.CANCELLED):
+            await message.answer("❌ Ссылка для спонсоров недействительна или уже отключена.")
+            return
+
+        await SponsorService.save_sponsor_session(session, user_id=db_user.id, giveaway_id=gw.id)
+        await state.set_state(SponsorOnboardingState.channel)
+        await state.update_data(gw_id=gw.id)
+
+        bot_uname = await get_bot_username(bot)
+        add_url = f"https://t.me/{bot_uname}?startchannel=true&admin=invite_users+post_messages+edit_messages"
+        user_channels = await ChannelService.list_channels_for_user(bot, session, db_user.id)
+        tz_name = await SettingsService.get(session, "timezone")
+
+        rows: list[list[InlineKeyboardButton]] = []
+        for ch in user_channels:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"📢 {ch.title[:36]}",
+                        callback_data=SponsorInvCB(action="pick", gw_id=gw.id, ch_id=ch.channel_id).pack(),
+                    )
+                ]
+            )
+        rows.append([InlineKeyboardButton(text="➕ Добавить бота в канал", url=add_url)])
+        rows.append([InlineKeyboardButton(text="❌ Отмена", callback_data=SponsorInvCB(action="cancel", gw_id=gw.id).pack())])
+
+        await message.answer(
+            f"🤝 <b>Приглашение стать спонсором</b>\n"
+            "━━━━━━━━━━━━━━\n"
+            f"🎯 Розыгрыш: <b>#{gw.id} {escape_html(gw.title)}</b>\n"
+            f"⏰ Итоги: <b>{format_local_datetime(gw.ends_at, tz_name)}</b>\n\n"
+            "<b>Как подключить свой канал:</b>\n"
+            "1️⃣ Нажми <b>«➕ Добавить бота в канал»</b> и выдай права админа — бот сам найдёт канал!\n"
+            "2️⃣ Либо выбери канал из списка выше / кнопкой <b>«📢 Выбрать мой канал»</b> внизу.\n"
+            "3️⃣ Либо отправь ссылку <code>https://t.me/channel</code>, <code>@username</code> или перешли пост из канала.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        await message.answer("Можно выбрать канал кнопкой ниже 👇", reply_markup=channel_picker_reply_kb(102))
+        return
+
+    if parsed.kind == "giveaway" and parsed.giveaway_code:
+        giveaway = await GiveawayService.get_by_code(session, parsed.giveaway_code)
         if giveaway is None:
             await message.answer("Розыгрыш не найден.")
             return
-        if ref_id and ref_id != db_user.id:
+        ref_id = parsed.referrer_id if parsed.referrer_id and parsed.referrer_id != db_user.id else 0
+        if ref_id:
             await state.update_data(pending_ref={str(giveaway.id): ref_id})
-        await send_user_giveaway_post(message, session, giveaway, db_user.id, ref_id=ref_id or 0)
+        await send_user_giveaway_post(message, session, giveaway, db_user.id, ref_id=ref_id)
         return
 
     await render_user_home(message, session, db_user)
 
 
-@router.message(Command("cancel"))
-async def cmd_cancel(message: Message, state: FSMContext) -> None:
+@router.message(StateFilter("*"), F.text.regexp(r"^/?postlot[a-zA-Z0-9]+(?:@[A-Za-z0-9_]+)?$"))
+async def cmd_postlot_code(
+    message: Message,
+    bot: Bot,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
     await state.clear()
-    await message.answer("Действие отменено.")
+    giveaway = await GiveawayService.get_by_post_code(session, message.text or "")
+    if giveaway is None:
+        await message.answer("❌ Розыгрыш по этому коду не найден.")
+        return
+
+    if giveaway.status in (GiveawayStatus.COMPLETED, GiveawayStatus.CANCELLED):
+        await message.answer("🏁 Этот розыгрыш уже завершён или отменён.")
+        return
+
+    await send_giveaway_preview_post(message, bot, session, giveaway)
+    await send_postlot_channel_picker(message, bot, session, giveaway, message.from_user.id)
+
+
+@router.callback_query(PostLotCB.filter(F.action == "refresh"))
+async def cb_postlot_refresh(
+    callback: CallbackQuery,
+    callback_data: PostLotCB,
+    bot: Bot,
+    session: AsyncSession,
+) -> None:
+    giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
+    if giveaway is None:
+        await callback.answer("Розыгрыш не найден.", show_alert=True)
+        return
+    await callback.answer("Список обновлён")
+    await send_postlot_channel_picker(callback, bot, session, giveaway, callback.from_user.id)
+
+
+@router.callback_query(PostLotCB.filter(F.action == "cancel"))
+async def cb_postlot_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await callback.answer("Отменено")
+    await safe_edit_or_send(callback, "❌ Публикация отменена.")
+
+
+@router.callback_query(PostLotCB.filter(F.action == "pick"))
+async def cb_postlot_pick(
+    callback: CallbackQuery,
+    callback_data: PostLotCB,
+    bot: Bot,
+    session: AsyncSession,
+) -> None:
+    giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
+    if giveaway is None:
+        await callback.answer("Розыгрыш не найден.", show_alert=True)
+        return
+
+    ch = await ChannelService.get_channel(session, callback_data.ch_id)
+    ch_title = ch.title if ch else str(callback_data.ch_id)
+    if ch is None:
+        resolved, err = await resolve_channel(bot, callback_data.ch_id)
+        if err or resolved is None:
+            await callback.answer("Канал недоступен.", show_alert=True)
+            return
+        ch_title = resolved.title
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Отмена ❌",
+                    callback_data=PostLotCB(action="refresh", gw_id=giveaway.id).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="Публикуем ✅",
+                    callback_data=PostLotCB(action="confirm", gw_id=giveaway.id, ch_id=callback_data.ch_id).pack(),
+                ),
+            ]
+        ]
+    )
+    await callback.answer()
+    await safe_edit_or_send(
+        callback,
+        f"ℹ️ Публикуем в канал - <i>{escape_html(ch_title)}</i>?",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(PostLotCB.filter(F.action == "manual"))
+async def cb_postlot_manual(
+    callback: CallbackQuery,
+    callback_data: PostLotCB,
+    state: FSMContext,
+) -> None:
+    await state.set_state(PostLotState.channel)
+    await state.update_data(gw_id=callback_data.gw_id)
+    await callback.answer()
+    await safe_edit_or_send(
+        callback,
+        "📝 Отправь ссылку на канал (<code>https://t.me/channel</code>), <code>@username</code>, ID (<code>-100...</code>) или перешли любой пост из канала.\n"
+        "Бот и ты должны быть администраторами в этом канале.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="⬅️ Назад к списку", callback_data=PostLotCB(action="refresh", gw_id=callback_data.gw_id).pack())]
+            ]
+        ),
+    )
+    if callback.message is not None:
+        await callback.message.answer("Или выбери канал кнопкой ниже 👇", reply_markup=channel_picker_reply_kb(103))
+
+
+@router.message(PostLotState.channel)
+async def st_postlot_manual(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+    session: AsyncSession,
+) -> None:
+    data = await state.get_data()
+    giveaway = await GiveawayService.get_by_id(session, data.get("gw_id", 0))
+    if giveaway is None:
+        await state.clear()
+        await message.answer("Розыгрыш не найден.", reply_markup=ReplyKeyboardRemove())
+        return
+
+    parsed = parse_channel_input(message)
+    if parsed.error or parsed.chat_ref is None:
+        await message.answer(f"❌ {parsed.error}")
+        return
+
+    resolved, err = await resolve_channel(bot, parsed.chat_ref, parsed.manual_invite_link)
+    if err or resolved is None:
+        await message.answer(f"❌ {err}")
+        return
+
+    if not resolved.bot_is_admin:
+        await message.answer(
+            f"❌ Бот ещё не администратор в канале <b>{escape_html(resolved.title)}</b>.\n"
+            "Добавь бота в админы с правом публикации постов и отправь канал снова."
+        )
+        return
+
+    user_is_ch_admin = await is_user_chat_admin(bot, resolved.chat_id, message.from_user.id)
+    user_is_bot_admin = await AdminService.is_admin(session, message.from_user.id)
+    if not user_is_ch_admin and not user_is_bot_admin:
+        await message.answer("❌ Публиковать в канал может только его администратор.")
+        return
+
+    await ChannelService.upsert_channel(
+        session=session,
+        channel_id=resolved.chat_id,
+        title=resolved.title,
+        username=resolved.username,
+        invite_link=resolved.invite_link,
+        bot_is_admin=True,
+        added_by=message.from_user.id,
+    )
+    await state.clear()
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Отмена ❌",
+                    callback_data=PostLotCB(action="refresh", gw_id=giveaway.id).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="Публикуем ✅",
+                    callback_data=PostLotCB(action="confirm", gw_id=giveaway.id, ch_id=resolved.chat_id).pack(),
+                ),
+            ]
+        ]
+    )
+    await message.answer("Канал найден 👍", reply_markup=ReplyKeyboardRemove())
+    await message.answer(
+        f"ℹ️ Публикуем в канал - <i>{escape_html(resolved.title)}</i>?",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(PostLotCB.filter(F.action == "confirm"))
+async def cb_postlot_confirm(
+    callback: CallbackQuery,
+    callback_data: PostLotCB,
+    bot: Bot,
+    session: AsyncSession,
+) -> None:
+    giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
+    if giveaway is None:
+        await callback.answer("Розыгрыш не найден.", show_alert=True)
+        return
+
+    if giveaway.status in (GiveawayStatus.COMPLETED, GiveawayStatus.CANCELLED):
+        await callback.answer("Розыгрыш уже завершён.", show_alert=True)
+        return
+
+    user_is_ch_admin = await is_user_chat_admin(bot, callback_data.ch_id, callback.from_user.id)
+    user_is_bot_admin = await AdminService.is_admin(session, callback.from_user.id)
+    if not user_is_ch_admin and not user_is_bot_admin:
+        await callback.answer("Вы не администратор этого канала.", show_alert=True)
+        return
+
+    ok, info = await GiveawayService.publish_to_channel(
+        bot,
+        session,
+        giveaway,
+        callback_data.ch_id,
+        published_by=callback.from_user.id,
+    )
+    if not ok:
+        await callback.answer("Ошибка публикации", show_alert=True)
+        await safe_edit_or_send(callback, f"❌ {info}")
+        return
+
+    await callback.answer("✅ Опубликовано!")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📢 Опубликовать в ещё один канал",
+                    callback_data=PostLotCB(action="refresh", gw_id=giveaway.id).pack(),
+                )
+            ]
+        ]
+    )
+    await safe_edit_or_send(callback, f"✅ {info}", reply_markup=kb)
+
+
+@router.callback_query(SponsorInvCB.filter(F.action == "cancel"))
+async def cb_sponsor_inv_cancel(
+    callback: CallbackQuery,
+    state: FSMContext,
+    session: AsyncSession,
+) -> None:
+    await state.clear()
+    await SponsorService.clear_sponsor_session(session, callback.from_user.id)
+    await callback.answer("Отменено")
+    await safe_edit_or_send(callback, "❌ Подключение спонсорского канала отменено.")
+
+
+@router.callback_query(SponsorInvCB.filter(F.action == "pick"))
+async def cb_sponsor_inv_pick(
+    callback: CallbackQuery,
+    callback_data: SponsorInvCB,
+    bot: Bot,
+    session: AsyncSession,
+) -> None:
+    gw = await GiveawayService.get_by_id(session, callback_data.gw_id)
+    if gw is None or not gw.sponsor_invite_active:
+        await callback.answer("Ссылка уже неактивна.", show_alert=True)
+        return
+
+    resolved, err = await resolve_channel(bot, callback_data.ch_id)
+    if err or resolved is None or not resolved.bot_is_admin:
+        await callback.answer("Бот должен быть админом в этом канале!", show_alert=True)
+        return
+
+    await SponsorService.save_sponsor_session(
+        session=session,
+        user_id=callback.from_user.id,
+        giveaway_id=gw.id,
+        channel_id=resolved.chat_id,
+        channel_title=resolved.title,
+        channel_username=resolved.username,
+        invite_link=resolved.invite_link,
+    )
+    ref_txt = f"@{escape_html(resolved.username)}" if resolved.username else (escape_html(resolved.invite_link) if resolved.invite_link else f"<code>{resolved.chat_id}</code>")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Подтвердить спонсорство", callback_data=SponsorInvCB(action="confirm", gw_id=gw.id).pack())],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data=SponsorInvCB(action="cancel", gw_id=gw.id).pack())],
+        ]
+    )
+    await callback.answer()
+    await safe_edit_or_send(
+        callback,
+        f"📢 <b>Проверь данные канала:</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"Канал: <b>{escape_html(resolved.title)}</b> ({ref_txt})\n"
+        f"Розыгрыш: <b>#{gw.id} {escape_html(gw.title)}</b>",
+        reply_markup=kb,
+    )
+
+
+@router.message(SponsorOnboardingState.channel)
+async def st_sponsor_onboarding_channel(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+    session: AsyncSession,
+) -> None:
+    data = await state.get_data()
+    gw_id = data.get("gw_id")
+    if not gw_id:
+        await state.clear()
+        return
+
+    gw = await GiveawayService.get_by_id(session, gw_id)
+    if gw is None or not gw.sponsor_invite_active:
+        await state.clear()
+        await SponsorService.clear_sponsor_session(session, message.from_user.id)
+        await message.answer("❌ Ссылка для спонсоров уже неактивна.", reply_markup=ReplyKeyboardRemove())
+        return
+
+    parsed = parse_channel_input(message)
+    if parsed.error or parsed.chat_ref is None:
+        await message.answer(f"❌ {parsed.error}")
+        return
+
+    resolved, err = await resolve_channel(bot, parsed.chat_ref, parsed.manual_invite_link)
+    if err or resolved is None:
+        await message.answer(f"❌ {err}")
+        return
+
+    if not resolved.bot_is_admin:
+        bot_uname = await get_bot_username(bot)
+        add_url = f"https://t.me/{bot_uname}?startchannel=true&admin=invite_users+post_messages"
+        await message.answer(
+            f"⚠️ Бот ещё не администратор в канале <b>{escape_html(resolved.title)}</b>.\n"
+            "Сначала добавь бота в админы канала — и он подхватит канал автоматически:",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="➕ Добавить бота в канал", url=add_url)]]
+            ),
+        )
+        return
+
+    user_ok = await is_user_chat_admin(bot, resolved.chat_id, message.from_user.id)
+    bot_adm = await AdminService.is_admin(session, message.from_user.id)
+    if not user_ok and not bot_adm:
+        await message.answer("❌ Подключить канал может только его администратор.")
+        return
+
+    await SponsorService.save_sponsor_session(
+        session=session,
+        user_id=message.from_user.id,
+        giveaway_id=gw.id,
+        channel_id=resolved.chat_id,
+        channel_title=resolved.title,
+        channel_username=resolved.username,
+        invite_link=resolved.invite_link,
+    )
+
+    ref_txt = f"@{escape_html(resolved.username)}" if resolved.username else (escape_html(resolved.invite_link) if resolved.invite_link else f"<code>{resolved.chat_id}</code>")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Подтвердить спонсорство", callback_data=SponsorInvCB(action="confirm", gw_id=gw.id).pack())],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data=SponsorInvCB(action="cancel", gw_id=gw.id).pack())],
+        ]
+    )
+    await message.answer("Канал проверен 👍", reply_markup=ReplyKeyboardRemove())
+    await message.answer(
+        f"📢 <b>Проверь данные канала:</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"Канал: <b>{escape_html(resolved.title)}</b> ({ref_txt})\n"
+        f"Розыгрыш: <b>#{gw.id} {escape_html(gw.title)}</b>",
+        reply_markup=kb,
+        disable_web_page_preview=True,
+    )
+
+
+@router.callback_query(SponsorInvCB.filter(F.action == "confirm"))
+async def cb_sponsor_inv_confirm(
+    callback: CallbackQuery,
+    bot: Bot,
+    session: AsyncSession,
+    db_user: User,
+    state: FSMContext,
+) -> None:
+    sp_sess = await SponsorService.get_sponsor_session(session, db_user.id)
+    if sp_sess is None or sp_sess.pending_channel_id is None:
+        await callback.answer("Сначала добавь бота в канал или отправь ссылку.", show_alert=True)
+        return
+
+    gw = await GiveawayService.get_by_id(session, sp_sess.giveaway_id)
+    if gw is None or not gw.sponsor_invite_active or gw.status in (GiveawayStatus.COMPLETED, GiveawayStatus.CANCELLED):
+        await SponsorService.clear_sponsor_session(session, db_user.id)
+        await state.clear()
+        await callback.answer("Ссылка уже неактивна.", show_alert=True)
+        await safe_edit_or_send(callback, "❌ Ссылка для спонсоров уже неактивна.")
+        return
+
+    pending_approval = not gw.sponsor_auto_approve
+    sponsor, info = await SponsorService.add_sponsor(
+        bot=bot,
+        session=session,
+        giveaway_id=gw.id,
+        channel_ref=sp_sess.pending_channel_id,
+        custom_link=sp_sess.pending_invite_link,
+        added_by=db_user.id,
+        via_invite=True,
+        pending_approval=pending_approval,
+    )
+    if sponsor is None:
+        await callback.answer("Ошибка подключения", show_alert=True)
+        await safe_edit_or_send(callback, f"❌ {info}")
+        return
+
+    await SponsorService.clear_sponsor_session(session, db_user.id)
+    await state.clear()
+    await callback.answer("✅ Готово!")
+
+    if pending_approval:
+        await safe_edit_or_send(
+            callback,
+            f"⏳ <b>Заявка отправлена!</b>\n\n"
+            f"Канал: <b>{escape_html(sponsor.channel_title)}</b>\n"
+            "Организатор подтвердит подключение в ближайшее время.",
+        )
+        admin_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="✅ Одобрить",
+                        callback_data=SponsorCB(action="approve", gw_id=gw.id, sp_id=sponsor.id).pack(),
+                    ),
+                    InlineKeyboardButton(
+                        text="❌ Отклонить",
+                        callback_data=SponsorCB(action="reject", gw_id=gw.id, sp_id=sponsor.id).pack(),
+                    ),
+                ]
+            ]
+        )
+    else:
+        await safe_edit_or_send(
+            callback,
+            f"✅ <b>Канал «{escape_html(sponsor.channel_title)}» подключён!</b>\n\n"
+            f"Теперь участники розыгрыша <b>#{gw.id} {escape_html(gw.title)}</b> обязаны быть подписаны на твой канал.",
+        )
+        admin_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🎁 К розыгрышу",
+                        callback_data=AdminGwCB(action="view", gw_id=gw.id).pack(),
+                    ),
+                    InlineKeyboardButton(
+                        text="🗑 Удалить",
+                        callback_data=SponsorCB(action="del", gw_id=gw.id, sp_id=sponsor.id).pack(),
+                    ),
+                ]
+            ]
+        )
+
+    await NotificationService.notify_admins_sponsor(bot, session, gw, sponsor, db_user, reply_markup=admin_kb)
+
+
+@router.callback_query(MenuCB.filter(F.section == "noop"))
+async def cb_noop(callback: CallbackQuery) -> None:
+    await callback.answer()
+
+
+@router.callback_query(MenuCB.filter(F.section == "user_home"))
+async def cb_user_home(
+    callback: CallbackQuery,
+    state: FSMContext,
+    session: AsyncSession,
+    db_user: User,
+) -> None:
+    await state.clear()
+    await callback.answer()
+    await render_user_home(callback, session, db_user)
+
+
+@router.callback_query(MenuCB.filter(F.section == "user_my"))
+async def cb_user_my(callback: CallbackQuery, session: AsyncSession, db_user: User) -> None:
+    rows_db = (
+        await session.execute(
+            select(Participant, Giveaway)
+            .join(Giveaway, Giveaway.id == Participant.giveaway_id)
+            .where(Participant.user_id == db_user.id)
+            .order_by(Participant.joined_at.desc())
+            .limit(15)
+        )
+    ).all()
+
+    lines = ["🎟 <b>Мои участия</b>", "━━━━━━━━━━━━━━"]
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    if not rows_db:
+        lines.append("Вы ещё не участвуете ни в одном розыгрыше.")
+    else:
+        for part, gw in rows_db:
+            icon = STATUS_LABELS[gw.status].split()[0]
+            lines.append(f"{icon} <b>#{gw.id}</b> {escape_html(gw.title)} — шансов: <b>{part.total_chances}</b>")
+            kb_rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"{icon} {gw.title[:36]}",
+                        callback_data=UserGwCB(action="open", gw_id=gw.id).pack(),
+                    )
+                ]
+            )
+
+    kb_rows.append([InlineKeyboardButton(text="🏠 Главная", callback_data=MenuCB(section="user_home").pack())])
+    await callback.answer()
+    await safe_edit_or_send(callback, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
 
 
 @router.message(Command("donate"))
 async def cmd_donate(message: Message, state: FSMContext) -> None:
     await state.set_state(DonateState.amount)
     await message.answer(
-        "⭐ <b>Поддержать донатом (Telegram Stars)</b>\n\n"
-        "Выберите сумму ниже или просто напишите в чат <b>любое число звёзд</b> (от 1 до 100 000):",
+        "⭐ <b>Поддержать донатом (Telegram Stars)</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        "Выбери сумму ниже или просто напиши в чат <b>любое число звёзд</b> (от 1 до 100 000):",
         reply_markup=donate_kb(),
     )
 
@@ -568,8 +1363,9 @@ async def cb_donate_menu(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     await safe_edit_or_send(
         callback,
-        "⭐ <b>Поддержать донатом (Telegram Stars)</b>\n\n"
-        "Выберите сумму ниже или просто напишите в чат <b>любое число звёзд</b> (от 1 до 100 000):",
+        "⭐ <b>Поддержать донатом (Telegram Stars)</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        "Выбери сумму ниже или просто напиши в чат <b>любое число звёзд</b> (от 1 до 100 000):",
         reply_markup=donate_kb(),
     )
 
@@ -605,7 +1401,7 @@ async def st_donate_custom_amount(message: Message, state: FSMContext) -> None:
     raw = (message.text or "").strip()
     if not raw.isdigit() or not (1 <= int(raw) <= MAX_STARS_AMOUNT):
         await message.answer(
-            f"Введите целое число звёзд от 1 до {MAX_STARS_AMOUNT} (или выберите кнопкой выше):",
+            f"Введи целое число звёзд от 1 до {MAX_STARS_AMOUNT} (или выбери кнопкой выше):",
             reply_markup=donate_kb(),
         )
         return
@@ -630,7 +1426,7 @@ async def on_successful_payment(
     if payment is None:
         return
     amount = payment.total_amount
-    await DonationService.record_donation(
+    _, created = await DonationService.record_donation(
         session=session,
         user_id=db_user.id,
         amount=amount,
@@ -638,8 +1434,9 @@ async def on_successful_payment(
         charge_id=payment.telegram_payment_charge_id,
         payload=payment.invoice_payload,
     )
-    await message.answer(f"🙏 <b>Спасибо за донат в {amount} ⭐!</b>\nВаша поддержка очень ценна.")
-    await NotificationService.notify_admins_donation(bot, session, db_user, amount)
+    await message.answer(f"🙏 <b>Спасибо за донат в {amount} ⭐!</b>\nТвоя поддержка очень ценна.")
+    if created:
+        await NotificationService.notify_admins_donation(bot, session, db_user, amount)
 
 
 @router.callback_query(UserGwCB.filter(F.action == "open"))
@@ -698,7 +1495,7 @@ async def cb_user_join(
 
     await callback.answer(result.message, show_alert=True)
     if not result.already_joined:
-        await GiveawayService.refresh_published_button(bot, session, giveaway)
+        GiveawayService.schedule_button_refresh(bot, giveaway.id)
 
     await send_user_giveaway_post(callback, session, giveaway, db_user.id, edit_markup_only=True)
 
@@ -713,7 +1510,7 @@ async def cb_user_ref(
 ) -> None:
     giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
     if giveaway is None or not giveaway.referral_enabled:
-        await callback.answer("Реферальная система недоступна.", show_alert=True)
+        await callback.answer("Реферальная система отключена.", show_alert=True)
         return
     participant = await ParticipantService.get_participant(session, giveaway.id, db_user.id)
     if participant is None:
@@ -727,13 +1524,18 @@ async def cb_user_ref(
             Referral.status == ReferralStatus.CONFIRMED,
         )
     ) or 0
-    me = await bot.get_me()
-    link = build_deep_link(me.username or "", giveaway.public_code, referrer_id=db_user.id)
+    bot_uname = await get_bot_username(bot)
+    link = build_deep_link(bot_uname, giveaway.public_code, referrer_id=db_user.id)
+    share_url = f"https://t.me/share/url?url={quote(link)}&text={quote('Участвуй в розыгрыше!')}"
     await callback.answer()
     if callback.message is not None:
         await callback.message.answer(
-            f"🔗 <b>Ваша реферальная ссылка:</b>\n<code>{link}</code>\n\n"
-            f"Приглашено: <b>{invited}</b> | Ваши шансы: <b>{participant.total_chances}</b>"
+            f"🎯 <b>Ваша реферальная ссылка:</b>\n"
+            f"<code>{link}</code>\n\n"
+            f"Приглашено: <b>{invited}</b> | Ваши шансы: <b>{participant.total_chances}</b>",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="📤 Поделиться ссылкой", url=share_url)]]
+            ),
         )
 
 
@@ -745,10 +1547,10 @@ async def cb_user_winners(callback: CallbackQuery, callback_data: UserGwCB, sess
         return
     winners = await WinnerService.list_winners(session, giveaway.id, only_active=True)
     await callback.answer()
-    lines = [f"🏆 <b>Победители — {escape_html(giveaway.title)}</b>\n"]
+    lines = [f"🏆 <b>Победители — {escape_html(giveaway.title)}</b>", "━━━━━━━━━━━━━━"]
     if winners:
         for win, usr in winners:
-            lines.append(f"{win.position}. {format_user_label(usr, win.user_id)}")
+            lines.append(f"<b>{win.position} место</b> — {format_user_label(usr, win.user_id)}")
     else:
         lines.append("Победители не выбраны.")
     if callback.message is not None:
@@ -763,10 +1565,11 @@ async def render_admin_home(
     st = await StatisticsService.get_global_stats(session)
     is_sa = await AdminService.is_superadmin(session, user_id)
     text_msg = (
-        f"🛠 <b>Админ-панель</b>\n\n"
-        f"🎯 Активных: <b>{st['giveaways_active']}</b> | Черновиков: <b>{st['giveaways_draft']}</b> | Завершённых: <b>{st['giveaways_completed']}</b>\n"
+        "⚙️ <b>Панель управления</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"🎁 Активных: <b>{st['giveaways_active']}</b> | Черновиков: <b>{st['giveaways_draft']}</b> | Завершённых: <b>{st['giveaways_completed']}</b>\n"
         f"👥 Пользователей: <b>{st['users_total']}</b> | Участий: <b>{st['participants_total']}</b>\n"
-        f"⭐ Собрано звёзд: <b>{st['stars_total']}</b>"
+        f"📢 Каналов бота: <b>{st['channels_total']}</b> | ⭐ Донаты: <b>{st['stars_total']} ⭐</b>"
     )
     await safe_edit_or_send(target, text_msg, reply_markup=admin_main_kb(is_sa))
 
@@ -775,11 +1578,6 @@ async def render_admin_home(
 async def cmd_admin(message: Message, session: AsyncSession, state: FSMContext) -> None:
     await state.clear()
     await render_admin_home(message, session, message.from_user.id)
-
-
-@admin_router.callback_query(MenuCB.filter(F.section == "noop"))
-async def cb_noop(callback: CallbackQuery) -> None:
-    await callback.answer()
 
 
 @admin_router.callback_query(MenuCB.filter(F.section == "home"))
@@ -796,14 +1594,15 @@ async def cb_create_start(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     await safe_edit_or_send(
         callback,
-        "➕ <b>Новый розыгрыш — Шаг 1/3</b>\n\n"
+        "➕ <b>Новый розыгрыш — Шаг 1/3</b>\n"
+        "━━━━━━━━━━━━━━\n"
         "Закинь готовый пост: <b>фото, видео или GIF с текстом</b> (или просто текст).\n"
-        "Всё форматирование (жирный, курсив, ссылки) сохранится 1 в 1.",
+        "Всё форматирование (жирный, курсив, встроенные ссылки) сохранится 1 в 1.",
         reply_markup=cancel_kb("home"),
     )
 
 
-def extract_post_payload(message: Message) -> tuple[Optional[str], MediaType, str, str]:
+def extract_post_payload(message: Message) -> tuple[Optional[str], MediaType, str, str, Optional[str]]:
     media_file_id: Optional[str] = None
     media_type = MediaType.NONE
     if message.photo:
@@ -818,15 +1617,22 @@ def extract_post_payload(message: Message) -> tuple[Optional[str], MediaType, st
 
     plain = message.caption if media_type != MediaType.NONE else message.text
     post_html = message.html_text or ""
+    if media_type == MediaType.NONE and not post_html.strip():
+        return None, MediaType.NONE, "", "", "Отправь фото/видео/GIF с текстом или текстовый пост."
+    if media_type != MediaType.NONE and len(plain or "") > 1024:
+        return None, MediaType.NONE, "", "", f"Подпись слишком длинная ({len(plain or '')}/1024 симв.)."
+    if media_type == MediaType.NONE and len(plain or "") > 4096:
+        return None, MediaType.NONE, "", "", f"Текст слишком длинный ({len(plain or '')}/4096 симв.)."
+
     title = extract_title_from_plain(plain)
-    return media_file_id, media_type, post_html, title
+    return media_file_id, media_type, post_html, title, None
 
 
 @admin_router.message(CreateGiveawayState.post)
 async def st_create_post(message: Message, state: FSMContext) -> None:
-    media_file_id, media_type, post_html, title = extract_post_payload(message)
-    if media_type == MediaType.NONE and not post_html.strip():
-        await message.answer("Отправь фото/видео/GIF с текстом или текстовый пост:", reply_markup=cancel_kb())
+    media_file_id, media_type, post_html, title, err = extract_post_payload(message)
+    if err:
+        await message.answer(f"❌ {err}", reply_markup=cancel_kb())
         return
 
     await state.update_data(
@@ -837,7 +1643,7 @@ async def st_create_post(message: Message, state: FSMContext) -> None:
     )
     await state.set_state(CreateGiveawayState.winners_count)
     await message.answer(
-        "➕ <b>Шаг 2/3</b>\n\nСколько <b>победителей</b>? (например: <code>9</code>)",
+        "➕ <b>Шаг 2/3</b>\n\nСколько будет <b>победителей</b>? (например: <code>9</code>)",
         reply_markup=cancel_kb(),
     )
 
@@ -853,8 +1659,11 @@ async def st_create_winners(message: Message, state: FSMContext, session: AsyncS
     tz_name = await SettingsService.get(session, "timezone")
     example = format_local_datetime(utcnow() + timedelta(days=7), tz_name)
     await message.answer(
-        f"➕ <b>Шаг 3/3</b>\n\nКогда <b>итоги</b> ({escape_html(tz_name)})?\n"
-        f"Пример: <code>{example}</code> или <code>17.12 10:00</code>",
+        f"➕ <b>Шаг 3/3</b>\n\nКогда подвести <b>итоги</b> ({escape_html(tz_name)})?\n\n"
+        f"Примеры:\n"
+        f"• <code>17.12 10:00</code>\n"
+        f"• <code>{example}</code>\n"
+        f"• <code>+30m</code>, <code>+6h</code>, <code>+7d</code>",
         reply_markup=cancel_kb(),
     )
 
@@ -885,7 +1694,12 @@ async def st_create_finish(message: Message, state: FSMContext, session: AsyncSe
         media_type=MediaType(data.get("media_type", MediaType.NONE.value)),
         status=GiveawayStatus.DRAFT,
     )
-    await render_admin_giveaway_card(message, session, giveaway, notice="Готово! Можно сразу публиковать в канал.")
+    await render_admin_giveaway_card(
+        message,
+        session,
+        giveaway,
+        notice=f"Готово! Код публикации: <code>/{giveaway.post_code}</code>",
+    )
 
 
 @admin_router.callback_query(MenuCB.filter(F.section == "giveaways"))
@@ -906,7 +1720,12 @@ async def cb_admin_giveaways(callback: CallbackQuery, callback_data: MenuCB, ses
     for gw in items:
         icon = STATUS_LABELS[gw.status].split()[0]
         rows.append(
-            [InlineKeyboardButton(text=f"{icon} #{gw.id} {gw.title[:34]}", callback_data=AdminGwCB(action="view", gw_id=gw.id).pack())]
+            [
+                InlineKeyboardButton(
+                    text=f"{icon} #{gw.id} {gw.title[:34]}",
+                    callback_data=AdminGwCB(action="view", gw_id=gw.id).pack(),
+                )
+            ]
         )
 
     if total_pages > 1:
@@ -918,10 +1737,10 @@ async def cb_admin_giveaways(callback: CallbackQuery, callback_data: MenuCB, ses
             nav.append(InlineKeyboardButton(text="▶️", callback_data=MenuCB(section="giveaways", page=page + 1).pack()))
         rows.append(nav)
 
-    rows.append([InlineKeyboardButton(text="➕ Создать розыгрыш", callback_data=MenuCB(section="create").pack())])
+    rows.append([InlineKeyboardButton(text="➕ Новый розыгрыш", callback_data=MenuCB(section="create").pack())])
     rows.append([InlineKeyboardButton(text="⬅️ Меню", callback_data=MenuCB(section="home").pack())])
 
-    text_msg = f"🎯 <b>Розыгрыши</b> (всего: {total})" if items else "🎯 <b>Розыгрыши</b>\n\nПока пусто."
+    text_msg = f"🎁 <b>Розыгрыши</b> (всего: {total})" if items else "🎁 <b>Розыгрыши</b>\n\nПока пусто."
     await safe_edit_or_send(callback, text_msg, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
@@ -931,30 +1750,54 @@ async def render_admin_giveaway_card(
     giveaway: Giveaway,
     notice: Optional[str] = None,
 ) -> None:
+    await GiveawayService.ensure_codes(session, giveaway)
     tz_name = await SettingsService.get(session, "timezone")
     cnt = await StatisticsService.get_giveaway_counts(session, giveaway.id)
+    pending_note = f" (+{cnt['sponsors_pending']} ⏳)" if cnt["sponsors_pending"] else ""
+
     lines = [
-        f"🎯 <b>#{giveaway.id} {escape_html(giveaway.title)}</b>",
+        f"🎁 <b>#{giveaway.id} {escape_html(giveaway.title)}</b>",
+        "━━━━━━━━━━━━━━",
         f"Статус: <b>{STATUS_LABELS[giveaway.status]}</b>",
         f"🏆 Победителей: <b>{giveaway.winners_count}</b> | ⏰ Итоги: <b>{format_local_datetime(giveaway.ends_at, tz_name)}</b>",
-        f"👥 Участников: <b>{cnt['participants']}</b> | 📢 Спонсоров: <b>{cnt['sponsors']}</b>",
+        f"👥 Участников: <b>{cnt['participants']}</b> | 📢 Спонсоров: <b>{cnt['sponsors']}{pending_note}</b>",
+        f"📡 Опубликовано в каналах: <b>{cnt['publications']}</b>",
+        f"📋 Код публикации: <code>/{giveaway.post_code}</code>",
         f"🤖 Автоитоги: <b>{'Да' if giveaway.auto_draw else 'Нет'}</b> | 🔗 Рефералы: <b>{'Да' if giveaway.referral_enabled else 'Нет'}</b>",
     ]
-    if giveaway.publish_channel_id:
-        lines.append(f"📡 Канал: <code>{giveaway.publish_channel_id}</code>")
     if notice:
         lines.append(f"\nℹ️ {notice}")
 
     rows: list[list[InlineKeyboardButton]] = []
     if giveaway.status in (GiveawayStatus.DRAFT, GiveawayStatus.ACTIVE):
-        pub_text = "📡 Опубликовать заново" if giveaway.publish_channel_id else "📡 Опубликовать в канал"
-        rows.append([InlineKeyboardButton(text=pub_text, callback_data=AdminGwCB(action="publish", gw_id=giveaway.id).pack())])
-        if giveaway.status == GiveawayStatus.DRAFT:
-            rows.append([InlineKeyboardButton(text="▶️ Активировать (без канала)", callback_data=AdminGwCB(action="activate", gw_id=giveaway.id).pack())])
         rows.append(
             [
-                InlineKeyboardButton(text=f"📢 Спонсоры ({cnt['sponsors']})", callback_data=SponsorCB(action="list", gw_id=giveaway.id).pack()),
-                InlineKeyboardButton(text=f"👥 Участники ({cnt['participants']})", callback_data=ParticipantCB(action="list", gw_id=giveaway.id, page=1).pack()),
+                InlineKeyboardButton(text="🚀 Опубликовать", callback_data=AdminGwCB(action="publish", gw_id=giveaway.id).pack()),
+                InlineKeyboardButton(text="📋 Код поста", callback_data=AdminGwCB(action="postcode", gw_id=giveaway.id).pack()),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"📢 Спонсоры ({cnt['sponsors']})",
+                    callback_data=SponsorCB(action="list", gw_id=giveaway.id).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="🔗 Ссылка спонсорам",
+                    callback_data=AdminGwCB(action="sp_link", gw_id=giveaway.id).pack(),
+                ),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"👥 Участники ({cnt['participants']})",
+                    callback_data=ParticipantCB(action="list", gw_id=giveaway.id, page=1).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="👁 Предпросмотр",
+                    callback_data=AdminGwCB(action="preview", gw_id=giveaway.id).pack(),
+                ),
             ]
         )
         rows.append(
@@ -963,20 +1806,26 @@ async def render_admin_giveaway_card(
                 InlineKeyboardButton(text="⚙️ Параметры", callback_data=AdminGwCB(action="params", gw_id=giveaway.id).pack()),
             ]
         )
-        rows.append(
-            [
-                InlineKeyboardButton(text="👁 Предпросмотр", callback_data=AdminGwCB(action="preview", gw_id=giveaway.id).pack()),
-                InlineKeyboardButton(text="🔗 Ссылка", callback_data=AdminGwCB(action="link", gw_id=giveaway.id).pack()),
-            ]
-        )
-        if giveaway.status == GiveawayStatus.ACTIVE:
-            rows.append([InlineKeyboardButton(text="🎲 Выбрать победителей сейчас", callback_data=WinnerCB(action="draw_confirm", gw_id=giveaway.id).pack())])
+        if giveaway.status == GiveawayStatus.DRAFT:
+            rows.append(
+                [InlineKeyboardButton(text="▶️ Активировать (без публикации)", callback_data=AdminGwCB(action="activate", gw_id=giveaway.id).pack())]
+            )
+        else:
+            rows.append(
+                [
+                    InlineKeyboardButton(text="🎲 Подвести итоги", callback_data=WinnerCB(action="draw_confirm", gw_id=giveaway.id).pack()),
+                    InlineKeyboardButton(text="🔄 Обновить кнопку", callback_data=AdminGwCB(action="refresh_btn", gw_id=giveaway.id).pack()),
+                ]
+            )
         rows.append([InlineKeyboardButton(text="🚫 Отменить розыгрыш", callback_data=AdminGwCB(action="cancel_gw", gw_id=giveaway.id).pack())])
     else:
         rows.append(
             [
                 InlineKeyboardButton(text="🏆 Победители / Реролл", callback_data=WinnerCB(action="list", gw_id=giveaway.id).pack()),
-                InlineKeyboardButton(text=f"👥 Участники ({cnt['participants']})", callback_data=ParticipantCB(action="list", gw_id=giveaway.id, page=1).pack()),
+                InlineKeyboardButton(
+                    text=f"👥 Участники ({cnt['participants']})",
+                    callback_data=ParticipantCB(action="list", gw_id=giveaway.id, page=1).pack(),
+                ),
             ]
         )
 
@@ -985,7 +1834,8 @@ async def render_admin_giveaway_card(
 
 
 @admin_router.callback_query(AdminGwCB.filter(F.action == "view"))
-async def cb_gw_view(callback: CallbackQuery, callback_data: AdminGwCB, session: AsyncSession) -> None:
+async def cb_gw_view(callback: CallbackQuery, callback_data: AdminGwCB, session: AsyncSession, state: FSMContext) -> None:
+    await state.clear()
     giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
     if giveaway is None:
         await callback.answer("Не найден.", show_alert=True)
@@ -994,23 +1844,55 @@ async def cb_gw_view(callback: CallbackQuery, callback_data: AdminGwCB, session:
     await render_admin_giveaway_card(callback, session, giveaway)
 
 
+@admin_router.callback_query(AdminGwCB.filter(F.action == "postcode"))
+async def cb_gw_postcode(
+    callback: CallbackQuery,
+    callback_data: AdminGwCB,
+    bot: Bot,
+    session: AsyncSession,
+) -> None:
+    giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
+    if giveaway is None:
+        await callback.answer("Не найден.", show_alert=True)
+        return
+    await GiveawayService.ensure_codes(session, giveaway)
+    bot_uname = await get_bot_username(bot)
+    direct_link = build_deep_link(bot_uname, giveaway.public_code)
+    code_cmd = f"/{giveaway.post_code}"
+    share_txt = (
+        f"Отправь боту @{bot_uname} этот код, чтобы выложить розыгрыш в свой канал:\n"
+        f"{code_cmd}"
+    )
+    share_url = f"https://t.me/share/url?url={quote(f'https://t.me/{bot_uname}')}&text={quote(share_txt)}"
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📤 Переслать код партнёру", url=share_url)],
+            [InlineKeyboardButton(text="🚀 Выложить сейчас", callback_data=AdminGwCB(action="publish", gw_id=giveaway.id).pack())],
+            [InlineKeyboardButton(text="⬅️ К розыгрышу", callback_data=AdminGwCB(action="view", gw_id=giveaway.id).pack())],
+        ]
+    )
+    await callback.answer()
+    await safe_edit_or_send(
+        callback,
+        f"📋 <b>Код публикации розыгрыша #{giveaway.id}</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"Нажми чтобы скопировать и отправь боту:\n\n"
+        f"<code>{code_cmd}</code>\n\n"
+        "Бот покажет готовый пост с кнопкой и предложит выбрать канал → <b>«Публикуем ✅»</b>.\n\n"
+        f"🔗 Прямая ссылка на участие:\n<code>{direct_link}</code>",
+        reply_markup=kb,
+    )
+
+
 @admin_router.callback_query(AdminGwCB.filter(F.action == "preview"))
-async def cb_gw_preview(callback: CallbackQuery, callback_data: AdminGwCB, session: AsyncSession) -> None:
+async def cb_gw_preview(callback: CallbackQuery, callback_data: AdminGwCB, bot: Bot, session: AsyncSession) -> None:
     giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
     if giveaway is None or callback.message is None:
         await callback.answer("Не найден.", show_alert=True)
         return
     await callback.answer()
-    post_html = get_giveaway_post_html(giveaway)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎉 Участвовать", callback_data=MenuCB(section="noop").pack())]])
-    if giveaway.media_file_id and giveaway.media_type == MediaType.PHOTO:
-        await callback.message.answer_photo(giveaway.media_file_id, caption=post_html or None, reply_markup=kb)
-    elif giveaway.media_file_id and giveaway.media_type == MediaType.VIDEO:
-        await callback.message.answer_video(giveaway.media_file_id, caption=post_html or None, reply_markup=kb)
-    elif giveaway.media_file_id and giveaway.media_type == MediaType.ANIMATION:
-        await callback.message.answer_animation(giveaway.media_file_id, caption=post_html or None, reply_markup=kb)
-    else:
-        await callback.message.answer(post_html, reply_markup=kb)
+    await send_giveaway_preview_post(callback.message, bot, session, giveaway)
 
 
 @admin_router.callback_query(AdminGwCB.filter(F.action == "activate"))
@@ -1025,16 +1907,14 @@ async def cb_gw_activate(callback: CallbackQuery, callback_data: AdminGwCB, sess
     await render_admin_giveaway_card(callback, session, giveaway, notice="Розыгрыш активен.")
 
 
-@admin_router.callback_query(AdminGwCB.filter(F.action == "link"))
-async def cb_gw_link(callback: CallbackQuery, callback_data: AdminGwCB, bot: Bot, session: AsyncSession) -> None:
+@admin_router.callback_query(AdminGwCB.filter(F.action == "refresh_btn"))
+async def cb_gw_refresh_btn(callback: CallbackQuery, callback_data: AdminGwCB, bot: Bot, session: AsyncSession) -> None:
     giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
     if giveaway is None:
         await callback.answer("Не найден.", show_alert=True)
         return
-    me = await bot.get_me()
-    link = build_deep_link(me.username or "", giveaway.public_code)
-    await callback.answer()
-    await render_admin_giveaway_card(callback, session, giveaway, notice=f"Ссылка:\n<code>{link}</code>")
+    ok = await GiveawayService.refresh_published_button(bot, session, giveaway)
+    await callback.answer("✅ Кнопка в каналах обновлена!" if ok else "Нет опубликованных постов.", show_alert=True)
 
 
 @admin_router.callback_query(AdminGwCB.filter(F.action == "cancel_gw"))
@@ -1051,44 +1931,122 @@ async def cb_gw_cancel(callback: CallbackQuery, callback_data: AdminGwCB, bot: B
 
 
 @admin_router.callback_query(AdminGwCB.filter(F.action == "publish"))
-async def cb_gw_publish(callback: CallbackQuery, callback_data: AdminGwCB, state: FSMContext) -> None:
-    await state.set_state(PublishState.channel)
-    await state.update_data(gw_id=callback_data.gw_id)
-    await callback.answer()
-    await safe_edit_or_send(
-        callback,
-        "📡 <b>Публикация в канал</b>\n\n"
-        "Отправь <code>@username</code> канала, ID (<code>-100...</code>) или перешли любой пост из канала.\n"
-        "Бот должен быть админом в канале.",
-        reply_markup=cancel_kb("giveaways"),
-    )
-
-
-@admin_router.message(PublishState.channel)
-async def st_gw_publish(message: Message, state: FSMContext, bot: Bot, session: AsyncSession) -> None:
-    data = await state.get_data()
-    giveaway = await GiveawayService.get_by_id(session, data["gw_id"])
+async def cb_gw_publish(
+    callback: CallbackQuery,
+    callback_data: AdminGwCB,
+    bot: Bot,
+    session: AsyncSession,
+) -> None:
+    giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
     if giveaway is None:
-        await state.clear()
+        await callback.answer("Не найден.", show_alert=True)
         return
+    await callback.answer()
+    if callback.message is not None:
+        await send_giveaway_preview_post(callback.message, bot, session, giveaway)
+        await send_postlot_channel_picker(callback.message, bot, session, giveaway, callback.from_user.id)
 
-    channel_ref: str | int
-    if message.forward_from_chat is not None:
-        channel_ref = message.forward_from_chat.id
-    else:
-        raw = (message.text or "").strip()
-        if not raw:
-            await message.answer("Отправь @username, ID канала или перешли пост:", reply_markup=cancel_kb("giveaways"))
-            return
-        channel_ref = int(raw) if raw.lstrip("-").isdigit() else raw
 
-    ok, info = await GiveawayService.publish_to_channel(bot, session, giveaway, channel_ref)
-    if not ok:
-        await message.answer(f"❌ {info}\n\nПопробуй ещё раз:", reply_markup=cancel_kb("giveaways"))
+async def render_sponsor_link_menu(
+    target: Message | CallbackQuery,
+    bot: Bot,
+    session: AsyncSession,
+    giveaway: Giveaway,
+) -> None:
+    await GiveawayService.ensure_codes(session, giveaway)
+    bot_uname = await get_bot_username(bot)
+    link = build_sponsor_invite_link(bot_uname, giveaway.sponsor_invite_token or "")
+    share_txt = f"Стань спонсором розыгрыша «{giveaway.title}» — перейди и подключи свой канал в 2 клика:"
+    share_url = f"https://t.me/share/url?url={quote(link)}&text={quote(share_txt)}"
+
+    via_cnt = await session.scalar(
+        select(func.count(GiveawaySponsor.id)).where(
+            GiveawaySponsor.giveaway_id == giveaway.id,
+            GiveawaySponsor.via_invite.is_(True),
+        )
+    ) or 0
+
+    status_txt = "🟢 Активна" if giveaway.sponsor_invite_active else "🔴 Отключена"
+    auto_txt = "ВКЛ (добавляются сразу)" if giveaway.sponsor_auto_approve else "ВЫКЛ (через твоё одобрение)"
+
+    text_msg = (
+        f"🔗 <b>Реферальная ссылка для спонсоров</b>\n"
+        f"🎯 Розыгрыш: <b>#{giveaway.id} {escape_html(giveaway.title)}</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"Статус ссылки: {status_txt}\n"
+        f"Авто-приём: <b>{auto_txt}</b>\n"
+        f"Подключено по ссылке: <b>{via_cnt}</b>\n\n"
+        f"Отправь эту ссылку людям — они зайдут, добавят бота в свой канал и подтвердят спонсорство:\n\n"
+        f"<code>{link}</code>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📤 Отправить спонсору", url=share_url)],
+            [
+                InlineKeyboardButton(
+                    text=f"⚡ Авто-приём: {'ВКЛ' if giveaway.sponsor_auto_approve else 'ВЫКЛ'}",
+                    callback_data=AdminGwCB(action="sp_auto", gw_id=giveaway.id).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔴 Отключить" if giveaway.sponsor_invite_active else "🟢 Включить",
+                    callback_data=AdminGwCB(action="sp_toggle", gw_id=giveaway.id).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="🔄 Новая ссылка",
+                    callback_data=AdminGwCB(action="sp_regen", gw_id=giveaway.id).pack(),
+                ),
+            ],
+            [InlineKeyboardButton(text="⬅️ К розыгрышу", callback_data=AdminGwCB(action="view", gw_id=giveaway.id).pack())],
+        ]
+    )
+    await safe_edit_or_send(target, text_msg, reply_markup=kb)
+
+
+@admin_router.callback_query(AdminGwCB.filter(F.action == "sp_link"))
+async def cb_gw_sp_link(callback: CallbackQuery, callback_data: AdminGwCB, bot: Bot, session: AsyncSession) -> None:
+    giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
+    if giveaway is None:
+        await callback.answer("Не найден.", show_alert=True)
         return
+    await callback.answer()
+    await render_sponsor_link_menu(callback, bot, session, giveaway)
 
-    await state.clear()
-    await render_admin_giveaway_card(message, session, giveaway, notice=f"✅ {info}")
+
+@admin_router.callback_query(AdminGwCB.filter(F.action == "sp_auto"))
+async def cb_gw_sp_auto(callback: CallbackQuery, callback_data: AdminGwCB, bot: Bot, session: AsyncSession) -> None:
+    giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
+    if giveaway is None:
+        await callback.answer("Не найден.", show_alert=True)
+        return
+    giveaway.sponsor_auto_approve = not giveaway.sponsor_auto_approve
+    await session.flush()
+    await callback.answer("Режим обновлён")
+    await render_sponsor_link_menu(callback, bot, session, giveaway)
+
+
+@admin_router.callback_query(AdminGwCB.filter(F.action == "sp_toggle"))
+async def cb_gw_sp_toggle(callback: CallbackQuery, callback_data: AdminGwCB, bot: Bot, session: AsyncSession) -> None:
+    giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
+    if giveaway is None:
+        await callback.answer("Не найден.", show_alert=True)
+        return
+    giveaway.sponsor_invite_active = not giveaway.sponsor_invite_active
+    await session.flush()
+    await callback.answer("Статус обновлён")
+    await render_sponsor_link_menu(callback, bot, session, giveaway)
+
+
+@admin_router.callback_query(AdminGwCB.filter(F.action == "sp_regen"))
+async def cb_gw_sp_regen(callback: CallbackQuery, callback_data: AdminGwCB, bot: Bot, session: AsyncSession) -> None:
+    giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
+    if giveaway is None:
+        await callback.answer("Не найден.", show_alert=True)
+        return
+    await GiveawayService.regenerate_sponsor_token(session, giveaway)
+    await callback.answer("🔄 Сгенерирована новая ссылка!", show_alert=True)
+    await render_sponsor_link_menu(callback, bot, session, giveaway)
 
 
 @admin_router.callback_query(AdminGwCB.filter(F.action == "edit_post"))
@@ -1111,9 +2069,9 @@ async def st_gw_edit_post(message: Message, state: FSMContext, session: AsyncSes
         await state.clear()
         return
 
-    media_file_id, media_type, post_html, title = extract_post_payload(message)
-    if media_type == MediaType.NONE and not post_html.strip():
-        await message.answer("Отправь пост с медиа или текстом:")
+    media_file_id, media_type, post_html, title, err = extract_post_payload(message)
+    if err:
+        await message.answer(f"❌ {err}")
         return
 
     giveaway.media_file_id = media_file_id
@@ -1135,8 +2093,24 @@ async def cb_gw_params(callback: CallbackQuery, callback_data: AdminGwCB, sessio
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🏆 Победителей", callback_data=AdminGwCB(action="edit_val", gw_id=giveaway.id, extra="winners").pack()),
-                InlineKeyboardButton(text="⏰ Дата итогов", callback_data=AdminGwCB(action="edit_val", gw_id=giveaway.id, extra="ends_at").pack()),
+                InlineKeyboardButton(
+                    text="🏆 Победителей",
+                    callback_data=AdminGwCB(action="edit_val", gw_id=giveaway.id, extra="winners").pack(),
+                ),
+                InlineKeyboardButton(
+                    text="⏰ Дата итогов",
+                    callback_data=AdminGwCB(action="edit_val", gw_id=giveaway.id, extra="ends_at").pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔘 Текст кнопки",
+                    callback_data=AdminGwCB(action="edit_val", gw_id=giveaway.id, extra="btn").pack(),
+                ),
+                InlineKeyboardButton(
+                    text=f"🎯 Реф. бонус (+{giveaway.referral_bonus_chances})",
+                    callback_data=AdminGwCB(action="edit_val", gw_id=giveaway.id, extra="ref_bonus").pack(),
+                ),
             ],
             [
                 InlineKeyboardButton(
@@ -1151,7 +2125,13 @@ async def cb_gw_params(callback: CallbackQuery, callback_data: AdminGwCB, sessio
             [InlineKeyboardButton(text="⬅️ Назад", callback_data=AdminGwCB(action="view", gw_id=giveaway.id).pack())],
         ]
     )
-    await safe_edit_or_send(callback, f"⚙️ <b>Параметры розыгрыша #{giveaway.id}</b>", reply_markup=kb)
+    await safe_edit_or_send(
+        callback,
+        f"⚙️ <b>Параметры розыгрыша #{giveaway.id}</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"🔘 Кнопка на посте: <b>{escape_html(giveaway.button_text)}</b>",
+        reply_markup=kb,
+    )
 
 
 @admin_router.callback_query(AdminGwCB.filter(F.action == "toggle_auto"))
@@ -1184,16 +2164,17 @@ async def cb_gw_edit_val(callback: CallbackQuery, callback_data: AdminGwCB, stat
     await state.update_data(gw_id=callback_data.gw_id, field=callback_data.extra)
     await callback.answer()
     tz_name = await SettingsService.get(session, "timezone")
-    prompt = (
-        "Введи новое количество победителей (1–500):"
-        if callback_data.extra == "winners"
-        else f"Введи новую дату итогов ({escape_html(tz_name)}), например <code>17.12.2026 10:00</code>:"
-    )
-    await safe_edit_or_send(callback, prompt, reply_markup=cancel_kb("giveaways"))
+    prompts = {
+        "winners": "🏆 Введи новое количество победителей (1–500):",
+        "ends_at": f"⏰ Введи новую дату итогов ({escape_html(tz_name)}), например <code>17.12 10:00</code> или <code>+2h</code>:",
+        "btn": "🔘 Введи новый текст кнопки на посте (до 40 символов), например <code>💎 Принять участие</code>:",
+        "ref_bonus": "🎯 Введи число бонусных шансов за 1 приглашённого друга (1–20):",
+    }
+    await safe_edit_or_send(callback, prompts.get(callback_data.extra, "Введи значение:"), reply_markup=cancel_kb("giveaways"))
 
 
 @admin_router.message(EditGiveawayState.value)
-async def st_gw_edit_val(message: Message, state: FSMContext, session: AsyncSession) -> None:
+async def st_gw_edit_val(message: Message, state: FSMContext, bot: Bot, session: AsyncSession) -> None:
     data = await state.get_data()
     giveaway = await GiveawayService.get_by_id(session, data["gw_id"])
     if giveaway is None:
@@ -1201,18 +2182,30 @@ async def st_gw_edit_val(message: Message, state: FSMContext, session: AsyncSess
         return
 
     raw = (message.text or "").strip()
-    if data["field"] == "winners":
+    field = data["field"]
+    if field == "winners":
         if not raw.isdigit() or not (1 <= int(raw) <= 500):
             await message.answer("Введи число от 1 до 500:")
             return
         giveaway.winners_count = int(raw)
-    else:
+    elif field == "ends_at":
         tz_name = await SettingsService.get(session, "timezone")
         try:
             giveaway.ends_at = parse_local_datetime(raw, tz_name)
         except ValueError as exc:
             await message.answer(str(exc))
             return
+    elif field == "btn":
+        if not raw or len(raw) > 40:
+            await message.answer("Текст кнопки должен быть от 1 до 40 символов:")
+            return
+        giveaway.button_text = raw
+        GiveawayService.schedule_button_refresh(bot, giveaway.id)
+    elif field == "ref_bonus":
+        if not raw.isdigit() or not (1 <= int(raw) <= 20):
+            await message.answer("Введи число от 1 до 20:")
+            return
+        giveaway.referral_bonus_chances = int(raw)
 
     await session.flush()
     await state.clear()
@@ -1225,39 +2218,60 @@ async def render_sponsors_menu(
     giveaway: Giveaway,
     notice: Optional[str] = None,
 ) -> None:
-    sponsors = await SponsorService.list_sponsors(session, giveaway.id, only_active=False)
-    lines = [f"📢 <b>Спонсоры — {escape_html(giveaway.title)}</b>"]
+    sponsors = await SponsorService.list_sponsors(session, giveaway.id, only_active=False, include_pending=True)
+    lines = [f"📢 <b>Спонсоры — {escape_html(giveaway.title)}</b>", "━━━━━━━━━━━━━━"]
     if not sponsors:
-        lines.append("\nСпонсоры не добавлены (проверка подписок отключена).")
+        lines.append("Спонсоры не добавлены (проверка подписок отключена).")
     else:
-        lines.append("")
-        for sp in sponsors:
-            st = "🟢" if sp.is_active else "⚪️"
-            lines.append(f"{st} {escape_html(sp.channel_title)}")
+        for idx, sp in enumerate(sponsors, start=1):
+            st = "⏳" if sp.pending_approval else ("🟢" if sp.is_active else "⚪️")
+            tag = " [по ссылке]" if sp.via_invite else ""
+            ref = f" @{escape_html(sp.channel_username)}" if sp.channel_username else ""
+            lines.append(f"{idx}. {st} <b>{escape_html(sp.channel_title)}</b>{ref}{tag}")
     if notice:
         lines.append(f"\nℹ️ {notice}")
 
     rows: list[list[InlineKeyboardButton]] = []
     for sp in sponsors:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"{'🟢' if sp.is_active else '⚪️'} {sp.channel_title[:24]}",
-                    callback_data=SponsorCB(action="toggle", gw_id=giveaway.id, sp_id=sp.id).pack(),
-                ),
-                InlineKeyboardButton(
-                    text="🗑",
-                    callback_data=SponsorCB(action="del", gw_id=giveaway.id, sp_id=sp.id).pack(),
-                ),
-            ]
-        )
-    rows.append([InlineKeyboardButton(text="➕ Добавить канал", callback_data=SponsorCB(action="add", gw_id=giveaway.id).pack())])
+        if sp.pending_approval:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"✅ Одобрить {sp.channel_title[:20]}",
+                        callback_data=SponsorCB(action="approve", gw_id=giveaway.id, sp_id=sp.id).pack(),
+                    ),
+                    InlineKeyboardButton(
+                        text="❌",
+                        callback_data=SponsorCB(action="reject", gw_id=giveaway.id, sp_id=sp.id).pack(),
+                    ),
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"{'🟢' if sp.is_active else '⚪️'} {sp.channel_title[:26]}",
+                        callback_data=SponsorCB(action="toggle", gw_id=giveaway.id, sp_id=sp.id).pack(),
+                    ),
+                    InlineKeyboardButton(
+                        text="🗑",
+                        callback_data=SponsorCB(action="del", gw_id=giveaway.id, sp_id=sp.id).pack(),
+                    ),
+                ]
+            )
+    rows.append(
+        [
+            InlineKeyboardButton(text="➕ Добавить канал", callback_data=SponsorCB(action="add", gw_id=giveaway.id).pack()),
+            InlineKeyboardButton(text="🔗 Ссылка спонсорам", callback_data=AdminGwCB(action="sp_link", gw_id=giveaway.id).pack()),
+        ]
+    )
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=AdminGwCB(action="view", gw_id=giveaway.id).pack())])
     await safe_edit_or_send(target, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @admin_router.callback_query(SponsorCB.filter(F.action == "list"))
-async def cb_sponsor_list(callback: CallbackQuery, callback_data: SponsorCB, session: AsyncSession) -> None:
+async def cb_sponsor_list(callback: CallbackQuery, callback_data: SponsorCB, session: AsyncSession, state: FSMContext) -> None:
+    await state.clear()
     giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
     if giveaway is None:
         await callback.answer("Не найден.", show_alert=True)
@@ -1273,10 +2287,19 @@ async def cb_sponsor_add(callback: CallbackQuery, callback_data: SponsorCB, stat
     await callback.answer()
     await safe_edit_or_send(
         callback,
-        "➕ Отправь <code>@username</code> канала, ID (<code>-100...</code>) или перешли пост из канала.\n"
-        "Для приватного канала можно дописать ссылку через пробел.\n"
+        "➕ <b>Добавление спонсора</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        "Отправь любой из вариантов:\n"
+        "• Ссылку: <code>https://t.me/channel</code>\n"
+        "• Username: <code>@channel</code>\n"
+        "• ID: <code>-1001234567890</code> (для приватного можно дописать ссылку через пробел)\n"
+        "• Или просто перешли любой пост из канала.\n\n"
         "Бот должен быть админом в этом канале.",
-        reply_markup=cancel_kb("giveaways"),
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="❌ Отмена", callback_data=SponsorCB(action="list", gw_id=callback_data.gw_id).pack())]
+            ]
+        ),
     )
 
 
@@ -1288,26 +2311,78 @@ async def st_sponsor_add(message: Message, state: FSMContext, bot: Bot, session:
         await state.clear()
         return
 
-    custom_link: Optional[str] = None
-    channel_ref: str | int
-    if message.forward_from_chat is not None:
-        channel_ref = message.forward_from_chat.id
-    else:
-        parts = (message.text or "").strip().split()
-        if not parts:
-            await message.answer("Укажи @username, ID или перешли пост:")
-            return
-        channel_ref = int(parts[0]) if parts[0].lstrip("-").isdigit() else parts[0]
-        if len(parts) > 1 and parts[1].startswith("http"):
-            custom_link = parts[1]
+    parsed = parse_channel_input(message)
+    if parsed.error or parsed.chat_ref is None:
+        await message.answer(
+            f"❌ {parsed.error}",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data=SponsorCB(action="list", gw_id=giveaway.id).pack())]]
+            ),
+        )
+        return
 
-    sponsor, msg = await SponsorService.add_sponsor(bot, session, giveaway.id, channel_ref, custom_link=custom_link)
+    sponsor, msg = await SponsorService.add_sponsor(
+        bot,
+        session,
+        giveaway.id,
+        parsed.chat_ref,
+        custom_link=parsed.manual_invite_link,
+        added_by=message.from_user.id,
+    )
     if sponsor is None:
-        await message.answer(f"❌ {msg}", reply_markup=cancel_kb("giveaways"))
+        await message.answer(
+            f"❌ {msg}",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data=SponsorCB(action="list", gw_id=giveaway.id).pack())]]
+            ),
+        )
         return
 
     await state.clear()
     await render_sponsors_menu(message, session, giveaway, notice=f"✅ {msg}")
+
+
+@admin_router.callback_query(SponsorCB.filter(F.action == "approve"))
+async def cb_sponsor_approve(callback: CallbackQuery, callback_data: SponsorCB, bot: Bot, session: AsyncSession) -> None:
+    giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
+    sponsor = await SponsorService.approve_sponsor(session, callback_data.sp_id)
+    if giveaway is None or sponsor is None:
+        await callback.answer("Не найдено.", show_alert=True)
+        return
+    await callback.answer("✅ Спонсор одобрен!")
+    if sponsor.added_by:
+        await NotificationService.send_user_message(
+            bot,
+            session,
+            sponsor.added_by,
+            f"✅ Твой канал <b>{escape_html(sponsor.channel_title)}</b> одобрен и подключён как спонсор к розыгрышу <b>#{giveaway.id}</b>!",
+            giveaway_id=giveaway.id,
+            notification_type="sponsor_approved",
+        )
+    await render_sponsors_menu(callback, session, giveaway, notice=f"Спонсор «{escape_html(sponsor.channel_title)}» одобрен.")
+
+
+@admin_router.callback_query(SponsorCB.filter(F.action == "reject"))
+async def cb_sponsor_reject(callback: CallbackQuery, callback_data: SponsorCB, bot: Bot, session: AsyncSession) -> None:
+    giveaway = await GiveawayService.get_by_id(session, callback_data.gw_id)
+    sponsor = await SponsorService.delete_sponsor(session, callback_data.sp_id)
+    if sponsor is None:
+        await callback.answer("Не найдено.", show_alert=True)
+        return
+    await callback.answer("❌ Заявка отклонена.")
+    if sponsor.added_by:
+        await NotificationService.send_user_message(
+            bot,
+            session,
+            sponsor.added_by,
+            f"❌ Заявка канала <b>{escape_html(sponsor.channel_title)}</b> в спонсоры розыгрыша <b>#{callback_data.gw_id}</b> отклонена.",
+            giveaway_id=callback_data.gw_id,
+            notification_type="sponsor_rejected",
+        )
+    if giveaway is not None:
+        await render_sponsors_menu(callback, session, giveaway, notice="Заявка отклонена.")
+    else:
+        await safe_edit_or_send(callback, "❌ Заявка отклонена.")
 
 
 @admin_router.callback_query(SponsorCB.filter(F.action == "toggle"))
@@ -1350,7 +2425,7 @@ async def render_participants_menu(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"{mark} {name[:16]}{uname[:14]}",
+                    text=f"{mark} {name[:16]}{uname[:14]} (🎟{pt.total_chances})",
                     callback_data=ParticipantCB(action="detail", gw_id=giveaway.id, pt_id=pt.id, page=page).pack(),
                 )
             ]
@@ -1388,7 +2463,8 @@ async def cb_participant_detail(callback: CallbackQuery, callback_data: Particip
     usr = await session.get(User, pt.user_id)
     tz_name = await SettingsService.get(session, "timezone")
     text_msg = (
-        f"👤 <b>Участник розыгрыша</b>\n\n"
+        f"👤 <b>Участник розыгрыша</b>\n"
+        "━━━━━━━━━━━━━━\n"
         f"{format_user_label(usr, pt.user_id)}\n"
         f"ID: <code>{pt.user_id}</code>\n"
         f"Вход: {format_local_datetime(pt.joined_at, tz_name)}\n"
@@ -1473,15 +2549,14 @@ async def render_winners_menu(
     notice: Optional[str] = None,
 ) -> None:
     winners = await WinnerService.list_winners(session, giveaway.id, only_active=True)
-    lines = [f"🏆 <b>Победители — {escape_html(giveaway.title)}</b>"]
+    lines = [f"🏆 <b>Победители — {escape_html(giveaway.title)}</b>", "━━━━━━━━━━━━━━"]
     rows: list[list[InlineKeyboardButton]] = []
 
     if not winners:
-        lines.append("\nПобедители ещё не выбраны.")
+        lines.append("Победители ещё не выбраны.")
     else:
-        lines.append("")
         for win, usr in winners:
-            lines.append(f"{win.position}. {format_user_label(usr, win.user_id)}")
+            lines.append(f"<b>{win.position} место</b> — {format_user_label(usr, win.user_id)}")
             rows.append(
                 [
                     InlineKeyboardButton(
@@ -1630,14 +2705,14 @@ async def render_user_profile(
     status_str = "🚫 Забанен" if usr.is_banned else ("🔕 Заблокировал бота" if usr.is_bot_blocked else "🟢 Активен")
 
     lines = [
-        f"👤 <b>Профиль пользователя</b>\n",
+        "👤 <b>Профиль пользователя</b>",
+        "━━━━━━━━━━━━━━",
         f"Имя: {format_user_label(usr, usr.id)}",
         f"ID: <code>{usr.id}</code>",
         f"Статус: <b>{status_str}</b>",
         f"Регистрация: {format_local_datetime(usr.created_at, tz_name)}",
         f"Активность: {format_local_datetime(usr.last_activity_at, tz_name)}",
-        f"\n🎯 Участий в розыгрышах: <b>{profile['joined_cnt']}</b>",
-        f"🏆 Побед: <b>{profile['wins_cnt']}</b>",
+        f"\n🎯 Участий: <b>{profile['joined_cnt']}</b> | 🏆 Побед: <b>{profile['wins_cnt']}</b>",
         f"🔗 Приглашено друзей: <b>{profile['refs_cnt']}</b>",
         f"⭐ Донаты: <b>{profile['stars_sum']} ⭐</b> ({profile['donations_cnt']} шт.)",
     ]
@@ -1682,26 +2757,68 @@ async def cb_user_dm(callback: CallbackQuery, callback_data: UsersCB, state: FSM
     await callback.answer()
     await safe_edit_or_send(
         callback,
-        f"✉️ Напиши сообщение для пользователя <code>{callback_data.uid}</code>:",
+        f"✉️ Отправь сообщение (текст или медиа) для пользователя <code>{callback_data.uid}</code>:",
         reply_markup=cancel_kb("home"),
     )
 
 
 @admin_router.message(UserManageState.direct_message)
-async def st_user_dm(message: Message, state: FSMContext, bot: Bot, session: AsyncSession) -> None:
+async def st_user_dm(message: Message, state: FSMContext, session: AsyncSession) -> None:
     data = await state.get_data()
     uid = data["target_uid"]
     page = data.get("page", 1)
-    text_val = message.html_text or ""
     await state.clear()
 
-    if not text_val.strip():
-        await render_user_profile(message, session, uid, page=page, notice="Пустое сообщение не отправлено.")
-        return
-
-    sent = await NotificationService.send_user_message(bot, session, uid, text_val, notification_type="admin_dm")
-    notice = "✅ Сообщение отправлено." if sent else "❌ Не удалось доставить (бот заблокирован пользователем)."
+    try:
+        await message.copy_to(chat_id=uid)
+        notice = "✅ Сообщение доставлено."
+    except TelegramAPIError as exc:
+        notice = f"❌ Не удалось доставить: {escape_html(str(exc))}"
     await render_user_profile(message, session, uid, page=page, notice=notice)
+
+
+@admin_router.callback_query(MenuCB.filter(F.section == "broadcast"))
+async def cb_broadcast_start(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(BroadcastState.post)
+    await callback.answer()
+    await safe_edit_or_send(
+        callback,
+        "📢 <b>Рассылка пользователям</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        "Отправь сообщение (текст, фото, видео или GIF), которое нужно разослать по всей базе:",
+        reply_markup=cancel_kb("home"),
+    )
+
+
+@admin_router.message(BroadcastState.post)
+async def st_broadcast_post(message: Message, state: FSMContext) -> None:
+    await state.update_data(bc_chat_id=message.chat.id, bc_msg_id=message.message_id)
+    await state.set_state(BroadcastState.confirm)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🚀 Отправить всем", callback_data=MenuCB(section="broadcast_go").pack())],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data=MenuCB(section="home").pack())],
+        ]
+    )
+    await message.answer("Подтверждаешь запуск рассылки этого сообщения?", reply_markup=kb)
+
+
+@admin_router.callback_query(MenuCB.filter(F.section == "broadcast_go"), StateFilter(BroadcastState.confirm))
+async def cb_broadcast_go(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    data = await state.get_data()
+    await state.clear()
+    await callback.answer("Рассылка запущена!")
+    await safe_edit_or_send(callback, "⏳ Идёт рассылка...")
+
+    sent, failed = await NotificationService.broadcast_copy(bot, data["bc_chat_id"], data["bc_msg_id"])
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Меню", callback_data=MenuCB(section="home").pack())]]
+    )
+    await safe_edit_or_send(
+        callback,
+        f"✅ <b>Рассылка завершена!</b>\n\nДоставлено: <b>{sent}</b>\nОшибок / блок: <b>{failed}</b>",
+        reply_markup=kb,
+    )
 
 
 @admin_router.callback_query(MenuCB.filter(F.section == "donations"))
@@ -1710,7 +2827,8 @@ async def cb_admin_donations(callback: CallbackQuery, session: AsyncSession) -> 
     tz_name = await SettingsService.get(session, "timezone")
 
     lines = [
-        f"⭐ <b>Донаты (Telegram Stars)</b>\n",
+        "⭐ <b>Донаты (Telegram Stars)</b>",
+        "━━━━━━━━━━━━━━",
         f"Всего собрано: <b>{summary['total_stars']} ⭐</b>",
         f"Оплат: <b>{summary['total_count']}</b> | Донатеров: <b>{summary['unique_donors']}</b>",
     ]
@@ -1724,7 +2842,9 @@ async def cb_admin_donations(callback: CallbackQuery, session: AsyncSession) -> 
     if recent:
         lines.append("\n🕒 <b>Последние донаты:</b>")
         for don, usr in recent:
-            lines.append(f"• {format_user_label(usr, don.user_id)} — <b>{don.amount} ⭐</b> ({format_local_datetime(don.created_at, tz_name)})")
+            lines.append(
+                f"• {format_user_label(usr, don.user_id)} — <b>{don.amount} ⭐</b> ({format_local_datetime(don.created_at, tz_name)})"
+            )
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="⬅️ Меню", callback_data=MenuCB(section="home").pack())]]
@@ -1738,11 +2858,13 @@ async def cb_global_stats(callback: CallbackQuery, session: AsyncSession) -> Non
     st = await StatisticsService.get_global_stats(session)
     db_kind = "SQLite" if settings.is_sqlite else "PostgreSQL"
     text_msg = (
-        f"📊 <b>Статистика</b>\n\n"
-        f"👤 Пользователей: <b>{st['users_total']}</b> (забанено: {st['users_banned']}, блок: {st['users_blocked']})\n"
+        "📊 <b>Статистика</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"👤 Пользователей: <b>{st['users_total']}</b> (бан: {st['users_banned']}, блок: {st['users_blocked']})\n"
         f"🟢 Активных розыгрышей: <b>{st['giveaways_active']}</b> (черновиков: {st['giveaways_draft']})\n"
         f"🏁 Завершённых: <b>{st['giveaways_completed']}</b>\n"
         f"🎟 Всего участий: <b>{st['participants_total']}</b>\n"
+        f"📢 Каналов бота: <b>{st['channels_total']}</b>\n"
         f"⭐ Всего донатов: <b>{st['stars_total']} ⭐</b>\n"
         f"🗄 БД: <b>{db_kind}</b>"
     )
@@ -1764,7 +2886,8 @@ async def render_settings_menu(
         return "🟢 ВКЛ" if cfg.get(k) == "1" else "⚪️ ВЫКЛ"
 
     text_msg = (
-        f"⚙️ <b>Настройки</b>\n\n"
+        "⚙️ <b>Настройки</b>\n"
+        "━━━━━━━━━━━━━━\n"
         f"🕒 Часовой пояс: <b>{escape_html(cfg['timezone'])}</b>\n"
         f"🔍 Перепроверка подписок перед итогом: <b>{flag('recheck_subs_before_draw')}</b>\n"
         f"📩 Писать победителям в ЛС: <b>{flag('notify_winners_dm')}</b>\n"
@@ -1850,7 +2973,7 @@ async def render_admins_menu(
     admins = await AdminService.list_admins(session)
     is_sa = await AdminService.is_superadmin(session, actor_id)
 
-    lines = ["🛡 <b>Администраторы</b>\n"]
+    lines = ["🛡 <b>Администраторы</b>", "━━━━━━━━━━━━━━"]
     rows: list[list[InlineKeyboardButton]] = []
     for adm, usr in admins:
         role_icon = "👑" if adm.role == AdminRole.SUPERADMIN else "🔧"
@@ -1932,9 +3055,10 @@ def backup_menu_kb() -> InlineKeyboardMarkup:
 async def send_backup_file(target: Message, session: AsyncSession) -> None:
     filename, archive_bytes, counts = await export_database_backup(session)
     caption = (
-        f"💾 <b>Бэкап БД</b>\n\n"
+        f"💾 <b>Бэкап БД</b>\n"
+        "━━━━━━━━━━━━━━\n"
         f"👤 Юзеров: <b>{counts.get('users', 0)}</b>\n"
-        f"🎯 Розыгрышей: <b>{counts.get('giveaways', 0)}</b>\n"
+        f"🎁 Розыгрышей: <b>{counts.get('giveaways', 0)}</b>\n"
         f"👥 Участников: <b>{counts.get('participants', 0)}</b>\n"
         f"⭐ Донатов: <b>{counts.get('donations', 0)}</b>"
     )
@@ -1958,7 +3082,10 @@ async def cb_backup_menu(callback: CallbackQuery, state: FSMContext) -> None:
     db_type = "SQLite" if settings.is_sqlite else "PostgreSQL"
     await safe_edit_or_send(
         callback,
-        f"💾 <b>Бэкап и восстановление БД</b>\n\nСУБД: <b>{db_type}</b>\nКоманда выгрузки: /backup",
+        f"💾 <b>Бэкап и восстановление БД</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"СУБД: <b>{db_type}</b>\n"
+        "Быстрая выгрузка: /backup",
         reply_markup=backup_menu_kb(),
     )
 
@@ -2015,12 +3142,13 @@ async def st_backup_file_received(message: Message, bot: Bot, state: FSMContext)
         ]
     )
     await message.answer(
-        f"✅ <b>Файл проверен!</b>\n\n"
+        f"✅ <b>Файл проверен!</b>\n"
+        "━━━━━━━━━━━━━━\n"
         f"• Юзеров: <b>{counts.get('users', 0)}</b>\n"
         f"• Розыгрышей: <b>{counts.get('giveaways', 0)}</b>\n"
         f"• Участников: <b>{counts.get('participants', 0)}</b>\n"
         f"• Донатов: <b>{counts.get('donations', 0)}</b>\n\n"
-        f"⚠️ Текущая база будет заменена данными из файла.",
+        "⚠️ Текущая база будет заменена данными из файла.",
         reply_markup=kb,
     )
 
@@ -2107,6 +3235,16 @@ async def run() -> None:
 
     dp.include_router(admin_router)
     dp.include_router(router)
+
+    await bot.set_my_commands(
+        [
+            BotCommand(command="start", description="Главное меню"),
+            BotCommand(command="donate", description="Поддержать донатом (Stars)"),
+            BotCommand(command="admin", description="Админ-панель"),
+            BotCommand(command="backup", description="Бэкап базы данных"),
+            BotCommand(command="cancel", description="Отменить действие"),
+        ]
+    )
 
     scheduler = SchedulerService(bot, interval_seconds=20)
     scheduler.start()
