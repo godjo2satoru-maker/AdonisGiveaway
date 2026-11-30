@@ -81,6 +81,8 @@ class Settings(BaseSettings):
             return url.replace("postgres://", "postgresql+asyncpg://", 1)
         if url.startswith("postgresql://"):
             return url.replace("postgresql://", "postgresql+asyncpg://", 1)
+        if url.startswith("postgresql+psycopg2://"):
+            return url.replace("postgresql+psycopg2://", "postgresql+asyncpg://", 1)
         return url
 
     @property
@@ -286,7 +288,7 @@ class Giveaway(Base, TimestampMixin):
     ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     auto_draw: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    referral_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    referral_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     referral_bonus_chances: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     max_referral_chances: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     created_by: Mapped[int] = mapped_column(
@@ -520,6 +522,30 @@ class BotSetting(Base):
     updated_by: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
 
 
+class Donation(Base):
+    __tablename__ = "donations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    amount: Mapped[int] = mapped_column(Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(String(16), default="XTR", nullable=False)
+    telegram_payment_charge_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    payload: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        nullable=False,
+    )
+
+
+VALID_ASYNCPG_SSL_MODES = {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+
+
 def _prepare_sqlite_path(database_url: str) -> None:
     parsed = make_url(database_url)
     if parsed.database and parsed.database != ":memory:":
@@ -529,16 +555,33 @@ def _prepare_sqlite_path(database_url: str) -> None:
 
 def _create_engine() -> AsyncEngine:
     engine_kwargs: dict[str, Any] = {"echo": False}
+    connect_args: dict[str, Any] = {}
+    url_obj = make_url(settings.database_url)
 
     if settings.is_sqlite:
         _prepare_sqlite_path(settings.database_url)
-        engine_kwargs["connect_args"] = {"timeout": 30}
+        connect_args["timeout"] = 30
     else:
+        query = dict(url_obj.query)
+        raw_ssl = query.pop("sslmode", None)
+        if isinstance(raw_ssl, tuple):
+            raw_ssl = raw_ssl[0] if raw_ssl else None
+        query.pop("channel_binding", None)
+        if raw_ssl:
+            mode = str(raw_ssl).lower()
+            if mode != "disable":
+                connect_args["ssl"] = mode if mode in VALID_ASYNCPG_SSL_MODES else "require"
+        if url_obj.host and ("pooler" in url_obj.host or url_obj.port == 6543):
+            connect_args["statement_cache_size"] = 0
+        url_obj = url_obj.set(query=query)
         engine_kwargs["pool_pre_ping"] = True
         engine_kwargs["pool_size"] = 10
         engine_kwargs["max_overflow"] = 20
 
-    db_engine = create_async_engine(settings.database_url, **engine_kwargs)
+    if connect_args:
+        engine_kwargs["connect_args"] = connect_args
+
+    db_engine = create_async_engine(url_obj, **engine_kwargs)
 
     if settings.is_sqlite:
         @event.listens_for(db_engine.sync_engine, "connect")
@@ -609,6 +652,7 @@ BACKUP_MODELS: list[tuple[str, type[Base]]] = [
     ("antifraud_events", AntiFraudEvent),
     ("notification_logs", NotificationLog),
     ("bot_settings", BotSetting),
+    ("donations", Donation),
 ]
 
 AUTOINCREMENT_TABLES: tuple[str, ...] = (
@@ -619,6 +663,7 @@ AUTOINCREMENT_TABLES: tuple[str, ...] = (
     "winners",
     "antifraud_events",
     "notification_logs",
+    "donations",
 )
 
 
