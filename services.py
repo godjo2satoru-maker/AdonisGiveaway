@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import re
 import secrets
 import string
 from dataclasses import dataclass
@@ -11,13 +12,14 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot
-from aiogram.enums import ChatMemberStatus
+from aiogram.enums import ChatMemberStatus, ChatType
 from aiogram.exceptions import (
+    TelegramAPIError,
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramRetryAfter,
 )
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageOriginChannel
 from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,10 +28,12 @@ from database import (
     AdminRole,
     AntiFraudEvent,
     AntiFraudSeverity,
+    BotChannel,
     BotSetting,
     Donation,
     DrawType,
     Giveaway,
+    GiveawayPublication,
     GiveawaySponsor,
     GiveawayStatus,
     MediaType,
@@ -38,6 +42,7 @@ from database import (
     Participant,
     Referral,
     ReferralStatus,
+    SponsorSession,
     User,
     Winner,
     WinnerStatus,
@@ -56,6 +61,17 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "notify_winners_dm": "1",
     "notify_channel_results": "1",
 }
+
+_BOT_USERNAME_CACHE: Optional[str] = None
+_REFRESH_TASKS: dict[int, asyncio.Task[None]] = {}
+
+
+async def get_bot_username(bot: Bot) -> str:
+    global _BOT_USERNAME_CACHE
+    if not _BOT_USERNAME_CACHE:
+        me = await bot.get_me()
+        _BOT_USERNAME_CACHE = me.username or ""
+    return _BOT_USERNAME_CACHE
 
 
 def escape_html(value: str) -> str:
@@ -81,6 +97,23 @@ def get_zoneinfo(tz_name: str) -> ZoneInfo:
 
 def parse_local_datetime(text_value: str, tz_name: str) -> datetime:
     cleaned = text_value.strip()
+    tz = get_zoneinfo(tz_name)
+    now_local = utcnow().astimezone(tz)
+
+    rel_match = re.fullmatch(r"\+(\d+)\s*([mhdмчд])", cleaned.lower())
+    if rel_match:
+        amount = int(rel_match.group(1))
+        unit = rel_match.group(2)
+        if amount <= 0:
+            raise ValueError("Укажи положительное число, например: +30m, +2h, +3d")
+        if unit in {"m", "м"}:
+            target = now_local + timedelta(minutes=amount)
+        elif unit in {"h", "ч"}:
+            target = now_local + timedelta(hours=amount)
+        else:
+            target = now_local + timedelta(days=amount)
+        return target.astimezone(ZoneInfo("UTC"))
+
     formats = ("%d.%m.%Y %H:%M", "%Y-%m-%d %H:%M", "%d.%m.%y %H:%M", "%d.%m %H:%M")
     parsed: Optional[datetime] = None
     used_fmt = ""
@@ -92,10 +125,10 @@ def parse_local_datetime(text_value: str, tz_name: str) -> datetime:
         except ValueError:
             continue
     if parsed is None:
-        raise ValueError("Формат: ДД.ММ.ГГГГ ЧЧ:ММ (например, 17.12.2026 10:00 или 17.12 10:00)")
-    tz = get_zoneinfo(tz_name)
+        raise ValueError(
+            "Неверный формат даты.\nПримеры: <code>17.12 10:00</code>, <code>17.12.2026 10:00</code>, <code>+2h</code>, <code>+3d</code>"
+        )
     if used_fmt == "%d.%m %H:%M":
-        now_local = utcnow().astimezone(tz)
         parsed = parsed.replace(year=now_local.year)
         if parsed.replace(tzinfo=tz) <= now_local:
             parsed = parsed.replace(year=now_local.year + 1)
@@ -125,30 +158,226 @@ def generate_public_code(length: int = 8) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
+def generate_post_code() -> str:
+    return f"postlot{secrets.randbelow(900000) + 100000}lb{secrets.randbelow(900000) + 100000}"
+
+
+def generate_sponsor_token() -> str:
+    return secrets.token_urlsafe(8)
+
+
 def build_deep_link(bot_username: str, public_code: str, referrer_id: Optional[int] = None) -> str:
     if referrer_id is not None:
         return f"https://t.me/{bot_username}?start=g_{public_code}_r_{referrer_id}"
     return f"https://t.me/{bot_username}?start=g_{public_code}"
 
 
-def parse_start_payload(payload: Optional[str]) -> tuple[Optional[str], Optional[int]]:
+def build_sponsor_invite_link(bot_username: str, token: str) -> str:
+    return f"https://t.me/{bot_username}?start=sp_{token}"
+
+
+@dataclass
+class StartPayload:
+    kind: Optional[str] = None
+    giveaway_code: Optional[str] = None
+    referrer_id: Optional[int] = None
+    sponsor_token: Optional[str] = None
+
+
+def parse_start_payload(payload: Optional[str]) -> StartPayload:
     if not payload:
-        return None, None
+        return StartPayload()
     cleaned = payload.strip()
-    if not cleaned.startswith("g_"):
-        return None, None
-    parts = cleaned.split("_")
-    if len(parts) == 2:
-        return parts[1], None
-    if len(parts) == 4 and parts[2] == "r" and parts[3].isdigit():
-        return parts[1], int(parts[3])
-    return None, None
+    if cleaned.startswith("sp_") and len(cleaned) > 3:
+        return StartPayload(kind="sponsor", sponsor_token=cleaned[3:])
+    if cleaned.startswith("g_"):
+        parts = cleaned.split("_")
+        if len(parts) == 2:
+            return StartPayload(kind="giveaway", giveaway_code=parts[1])
+        if len(parts) == 4 and parts[2] == "r" and parts[3].isdigit():
+            return StartPayload(kind="giveaway", giveaway_code=parts[1], referrer_id=int(parts[3]))
+    return StartPayload()
 
 
 def get_giveaway_post_html(giveaway: Giveaway) -> str:
     if giveaway.description:
         return giveaway.description
     return f"🎉 <b>{escape_html(giveaway.title)}</b>"
+
+
+@dataclass
+class ParsedChannelInput:
+    chat_ref: Optional[int | str] = None
+    manual_invite_link: Optional[str] = None
+    error: Optional[str] = None
+
+
+def parse_channel_input(message: Message) -> ParsedChannelInput:
+    if message.chat_shared is not None:
+        return ParsedChannelInput(chat_ref=message.chat_shared.chat_id)
+
+    if isinstance(message.forward_origin, MessageOriginChannel):
+        return ParsedChannelInput(chat_ref=message.forward_origin.chat.id)
+
+    origin_chat = getattr(message.forward_origin, "chat", None) if message.forward_origin else None
+    if origin_chat is not None:
+        return ParsedChannelInput(chat_ref=origin_chat.id)
+
+    if message.forward_from_chat is not None:
+        return ParsedChannelInput(chat_ref=message.forward_from_chat.id)
+
+    raw = (message.text or message.caption or "").strip()
+    if not raw:
+        return ParsedChannelInput(
+            error="Отправь ссылку на канал (<code>https://t.me/channel</code>), <code>@username</code>, ID <code>-100...</code> или перешли любой пост из канала."
+        )
+
+    tokens = raw.split()
+    chat_ref: Optional[int | str] = None
+    invite_link: Optional[str] = None
+    saw_private_invite = False
+
+    for token in tokens:
+        tok = token.strip().rstrip("/").rstrip(".,;")
+
+        if re.fullmatch(r"-100\d{5,}", tok) or re.fullmatch(r"-\d{5,}", tok):
+            chat_ref = int(tok)
+            continue
+
+        m_priv_post = re.search(
+            r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/c/(\d+)(?:/\d+)?",
+            tok,
+            re.IGNORECASE,
+        )
+        if m_priv_post:
+            chat_ref = int(f"-100{m_priv_post.group(1)}")
+            continue
+
+        m_invite = re.search(
+            r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/(?:\+[A-Za-z0-9_-]+|joinchat/[A-Za-z0-9_-]+)",
+            tok,
+            re.IGNORECASE,
+        )
+        if m_invite:
+            link = m_invite.group(0)
+            if not link.lower().startswith("http"):
+                link = "https://" + link
+            invite_link = link
+            saw_private_invite = True
+            continue
+
+        m_pub = re.search(
+            r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})(?:/\d+)?(?:\?.*)?$",
+            tok,
+            re.IGNORECASE,
+        )
+        if m_pub:
+            uname = m_pub.group(1)
+            chat_ref = f"@{uname}"
+            if not invite_link:
+                invite_link = f"https://t.me/{uname}"
+            continue
+
+        if tok.startswith("@") and re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{3,31}", tok):
+            chat_ref = tok
+            if not invite_link:
+                invite_link = f"https://t.me/{tok[1:]}"
+            continue
+
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", tok) and chat_ref is None:
+            chat_ref = f"@{tok}"
+            if not invite_link:
+                invite_link = f"https://t.me/{tok}"
+            continue
+
+    if chat_ref is None:
+        if saw_private_invite:
+            return ParsedChannelInput(
+                error=(
+                    "По приватной ссылке <code>t.me/+...</code> Telegram не отдаёт ID канала.\n\n"
+                    "Как подключить приватный канал:\n"
+                    "• Перешли любой пост из этого канала сюда\n"
+                    "• Или нажми кнопку <b>«📢 Выбрать канал»</b>\n"
+                    "• Или отправь ID и ссылку через пробел: <code>-1001234567890 https://t.me/+...</code>"
+                )
+            )
+        return ParsedChannelInput(
+            error="Не удалось распознать канал. Отправь <code>https://t.me/channel</code>, <code>@username</code>, ID <code>-100...</code> или перешли пост."
+        )
+
+    return ParsedChannelInput(chat_ref=chat_ref, manual_invite_link=invite_link)
+
+
+@dataclass
+class ResolvedChannel:
+    chat_id: int
+    title: str
+    username: Optional[str]
+    invite_link: Optional[str]
+    bot_is_admin: bool
+
+
+async def resolve_channel(
+    bot: Bot,
+    chat_ref: int | str,
+    manual_invite_link: Optional[str] = None,
+) -> tuple[Optional[ResolvedChannel], Optional[str]]:
+    try:
+        chat = await bot.get_chat(chat_ref)
+    except TelegramAPIError as exc:
+        err_lower = str(exc).lower()
+        if "chat not found" in err_lower:
+            return None, (
+                f"Канал <code>{escape_html(str(chat_ref))}</code> не найден или недоступен боту.\n"
+                "Проверь ссылку и убедись, что бот добавлен администратором в этот канал."
+            )
+        return None, f"Ошибка Telegram API: {escape_html(str(exc))}"
+
+    if chat.type not in (ChatType.CHANNEL, ChatType.SUPERGROUP, ChatType.GROUP):
+        return None, "Это не канал и не группа."
+
+    me = await bot.get_me()
+    bot_is_admin = False
+    try:
+        member = await bot.get_chat_member(chat.id, me.id)
+        bot_is_admin = member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
+    except TelegramAPIError:
+        bot_is_admin = False
+
+    invite_link = manual_invite_link
+    if not invite_link:
+        if chat.username:
+            invite_link = f"https://t.me/{chat.username}"
+        elif chat.invite_link:
+            invite_link = chat.invite_link
+        elif bot_is_admin:
+            try:
+                created = await bot.create_chat_invite_link(chat.id, name="Giveaway Link")
+                invite_link = created.invite_link
+            except TelegramAPIError:
+                try:
+                    invite_link = await bot.export_chat_invite_link(chat.id)
+                except TelegramAPIError:
+                    invite_link = None
+
+    return (
+        ResolvedChannel(
+            chat_id=chat.id,
+            title=chat.title or (f"@{chat.username}" if chat.username else str(chat.id)),
+            username=chat.username,
+            invite_link=invite_link,
+            bot_is_admin=bot_is_admin,
+        ),
+        None,
+    )
+
+
+async def is_user_chat_admin(bot: Bot, chat_id: int, user_id: int) -> bool:
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+        return member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
+    except TelegramAPIError:
+        return False
 
 
 class SettingsService:
@@ -255,6 +484,89 @@ class AdminService:
         return True, "Администратор удалён."
 
 
+class ChannelService:
+    @staticmethod
+    async def upsert_channel(
+        session: AsyncSession,
+        channel_id: int,
+        title: str,
+        username: Optional[str] = None,
+        invite_link: Optional[str] = None,
+        bot_is_admin: bool = True,
+        added_by: Optional[int] = None,
+    ) -> BotChannel:
+        ch = await session.get(BotChannel, channel_id)
+        if ch is None:
+            ch = BotChannel(
+                channel_id=channel_id,
+                title=(title or str(channel_id))[:255],
+                username=username,
+                invite_link=invite_link,
+                added_by=added_by,
+                bot_is_admin=bot_is_admin,
+            )
+            session.add(ch)
+        else:
+            if title:
+                ch.title = title[:255]
+            ch.username = username
+            if invite_link:
+                ch.invite_link = invite_link
+            ch.bot_is_admin = bot_is_admin
+            if added_by and not ch.added_by:
+                ch.added_by = added_by
+        await session.flush()
+        return ch
+
+    @staticmethod
+    async def mark_bot_removed(session: AsyncSession, channel_id: int) -> None:
+        ch = await session.get(BotChannel, channel_id)
+        if ch is not None:
+            ch.bot_is_admin = False
+            await session.flush()
+
+    @staticmethod
+    async def get_channel(session: AsyncSession, channel_id: int) -> Optional[BotChannel]:
+        return await session.get(BotChannel, channel_id)
+
+    @staticmethod
+    async def list_channels_for_user(
+        bot: Bot,
+        session: AsyncSession,
+        user_id: int,
+    ) -> list[BotChannel]:
+        stmt = (
+            select(BotChannel)
+            .where(BotChannel.bot_is_admin.is_(True))
+            .order_by(BotChannel.updated_at.desc())
+            .limit(30)
+        )
+        candidates = list((await session.execute(stmt)).scalars().all())
+        if not candidates:
+            return []
+
+        me = await bot.get_me()
+        sem = asyncio.Semaphore(5)
+
+        async def _check(ch: BotChannel) -> Optional[BotChannel]:
+            async with sem:
+                try:
+                    bot_m = await bot.get_chat_member(ch.channel_id, me.id)
+                    if bot_m.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                        ch.bot_is_admin = False
+                        return None
+                    usr_m = await bot.get_chat_member(ch.channel_id, user_id)
+                    if usr_m.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                        return ch
+                    return None
+                except TelegramAPIError:
+                    return None
+
+        results = await asyncio.gather(*(_check(c) for c in candidates))
+        await session.flush()
+        return [c for c in results if c is not None]
+
+
 class UserService:
     @staticmethod
     async def list_users(
@@ -346,7 +658,14 @@ class DonationService:
         currency: str = "XTR",
         charge_id: Optional[str] = None,
         payload: Optional[str] = None,
-    ) -> Donation:
+    ) -> tuple[Donation, bool]:
+        if charge_id:
+            existing = await session.scalar(
+                select(Donation).where(Donation.telegram_payment_charge_id == charge_id)
+            )
+            if existing is not None:
+                return existing, False
+
         donation = Donation(
             user_id=user_id,
             amount=amount,
@@ -356,7 +675,7 @@ class DonationService:
         )
         session.add(donation)
         await session.flush()
-        return donation
+        return donation, True
 
     @staticmethod
     async def get_summary(session: AsyncSession, limit: int = 10) -> dict[str, object]:
@@ -406,15 +725,29 @@ class GiveawayService:
         media_file_id: Optional[str] = None,
         media_type: MediaType = MediaType.NONE,
         status: GiveawayStatus = GiveawayStatus.DRAFT,
+        button_text: str = "💎 Принять участие",
     ) -> Giveaway:
         code = generate_public_code()
-        while (
-            await session.scalar(select(Giveaway.id).where(Giveaway.public_code == code))
-        ) is not None:
+        while (await session.scalar(select(Giveaway.id).where(Giveaway.public_code == code))) is not None:
             code = generate_public_code()
+
+        post_code = generate_post_code()
+        while (await session.scalar(select(Giveaway.id).where(Giveaway.post_code == post_code))) is not None:
+            post_code = generate_post_code()
+
+        sp_token = generate_sponsor_token()
+        while (
+            await session.scalar(select(Giveaway.id).where(Giveaway.sponsor_invite_token == sp_token))
+        ) is not None:
+            sp_token = generate_sponsor_token()
 
         giveaway = Giveaway(
             public_code=code,
+            post_code=post_code,
+            sponsor_invite_token=sp_token,
+            sponsor_invite_active=True,
+            sponsor_auto_approve=True,
+            button_text=button_text[:64],
             title=title.strip() or "Розыгрыш",
             description=post_html,
             prizes_text="",
@@ -434,12 +767,58 @@ class GiveawayService:
         return giveaway
 
     @staticmethod
+    async def ensure_codes(session: AsyncSession, giveaway: Giveaway) -> Giveaway:
+        changed = False
+        if not giveaway.post_code:
+            post_code = generate_post_code()
+            while (await session.scalar(select(Giveaway.id).where(Giveaway.post_code == post_code))) is not None:
+                post_code = generate_post_code()
+            giveaway.post_code = post_code
+            changed = True
+        if not giveaway.sponsor_invite_token:
+            sp_token = generate_sponsor_token()
+            while (
+                await session.scalar(select(Giveaway.id).where(Giveaway.sponsor_invite_token == sp_token))
+            ) is not None:
+                sp_token = generate_sponsor_token()
+            giveaway.sponsor_invite_token = sp_token
+            changed = True
+        if changed:
+            await session.flush()
+        return giveaway
+
+    @staticmethod
+    async def regenerate_sponsor_token(session: AsyncSession, giveaway: Giveaway) -> str:
+        sp_token = generate_sponsor_token()
+        while (
+            await session.scalar(select(Giveaway.id).where(Giveaway.sponsor_invite_token == sp_token))
+        ) is not None:
+            sp_token = generate_sponsor_token()
+        giveaway.sponsor_invite_token = sp_token
+        giveaway.sponsor_invite_active = True
+        await session.flush()
+        return sp_token
+
+    @staticmethod
     async def get_by_id(session: AsyncSession, giveaway_id: int) -> Optional[Giveaway]:
         return await session.get(Giveaway, giveaway_id)
 
     @staticmethod
     async def get_by_code(session: AsyncSession, public_code: str) -> Optional[Giveaway]:
         stmt = select(Giveaway).where(Giveaway.public_code == public_code)
+        return await session.scalar(stmt)
+
+    @staticmethod
+    async def get_by_post_code(session: AsyncSession, raw_code: str) -> Optional[Giveaway]:
+        cleaned = raw_code.strip().lstrip("/").split("@")[0].split()[0].lower()
+        if not cleaned:
+            return None
+        stmt = select(Giveaway).where(func.lower(Giveaway.post_code) == cleaned)
+        return await session.scalar(stmt)
+
+    @staticmethod
+    async def get_by_sponsor_token(session: AsyncSession, token: str) -> Optional[Giveaway]:
+        stmt = select(Giveaway).where(Giveaway.sponsor_invite_token == token)
         return await session.scalar(stmt)
 
     @staticmethod
@@ -463,25 +842,46 @@ class GiveawayService:
         return items, total
 
     @staticmethod
-    async def _channel_markup(
+    async def list_publications(session: AsyncSession, giveaway_id: int) -> list[GiveawayPublication]:
+        stmt = (
+            select(GiveawayPublication)
+            .where(GiveawayPublication.giveaway_id == giveaway_id)
+            .order_by(GiveawayPublication.created_at.desc())
+        )
+        return list((await session.execute(stmt)).scalars().all())
+
+    @staticmethod
+    async def build_channel_markup(
         bot: Bot,
         session: AsyncSession,
         giveaway: Giveaway,
+        include_counter: bool = True,
     ) -> Optional[InlineKeyboardMarkup]:
-        if giveaway.status != GiveawayStatus.ACTIVE:
-            return None
-        me = await bot.get_me()
-        participants_count = await session.scalar(
-            select(func.count(Participant.id)).where(
-                Participant.giveaway_id == giveaway.id,
-                Participant.is_disqualified.is_(False),
+        bot_uname = await get_bot_username(bot)
+        deep_link = build_deep_link(bot_uname, giveaway.public_code)
+
+        if giveaway.status in (GiveawayStatus.DRAFT, GiveawayStatus.ACTIVE):
+            base_label = giveaway.button_text or "💎 Принять участие"
+            if include_counter:
+                participants_count = await session.scalar(
+                    select(func.count(Participant.id)).where(
+                        Participant.giveaway_id == giveaway.id,
+                        Participant.is_disqualified.is_(False),
+                    )
+                ) or 0
+                btn_label = f"{base_label} ({participants_count})" if participants_count > 0 else base_label
+            else:
+                btn_label = base_label
+            return InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text=btn_label, url=deep_link)]]
             )
-        ) or 0
-        deep_link = build_deep_link(me.username or "", giveaway.public_code)
-        btn_label = f"🎉 Участвовать ({participants_count})" if participants_count > 0 else "🎉 Участвовать"
-        return InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text=btn_label, url=deep_link)]]
-        )
+
+        if giveaway.status == GiveawayStatus.COMPLETED:
+            return InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="🏆 Смотреть итоги", url=deep_link)]]
+            )
+
+        return None
 
     @staticmethod
     async def publish_to_channel(
@@ -489,64 +889,119 @@ class GiveawayService:
         session: AsyncSession,
         giveaway: Giveaway,
         channel_ref: str | int,
+        published_by: Optional[int] = None,
     ) -> tuple[bool, str]:
-        try:
-            chat = await bot.get_chat(channel_ref)
-        except Exception as exc:
-            return False, f"Канал не найден или недоступен: {exc}"
+        resolved, err = await resolve_channel(bot, channel_ref)
+        if err or resolved is None:
+            return False, err or "Канал не найден."
 
-        me = await bot.get_me()
-        try:
-            bot_member = await bot.get_chat_member(chat.id, me.id)
-            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
-                return False, "Добавьте бота администратором в канал для публикации."
-        except Exception as exc:
-            return False, f"Не удалось проверить права бота в канале: {exc}"
+        if not resolved.bot_is_admin:
+            return False, f"Добавьте бота администратором в канал «{escape_html(resolved.title)}» для публикации."
+
+        await ChannelService.upsert_channel(
+            session=session,
+            channel_id=resolved.chat_id,
+            title=resolved.title,
+            username=resolved.username,
+            invite_link=resolved.invite_link,
+            bot_is_admin=True,
+            added_by=published_by,
+        )
 
         if giveaway.status == GiveawayStatus.DRAFT:
             giveaway.status = GiveawayStatus.ACTIVE
             await session.flush()
 
         post_html = get_giveaway_post_html(giveaway)
-        markup = await GiveawayService._channel_markup(bot, session, giveaway)
+        markup = await GiveawayService.build_channel_markup(bot, session, giveaway, include_counter=True)
 
         try:
             if giveaway.media_file_id and giveaway.media_type == MediaType.PHOTO:
-                sent = await bot.send_photo(chat.id, giveaway.media_file_id, caption=post_html or None, reply_markup=markup)
+                sent = await bot.send_photo(
+                    resolved.chat_id, giveaway.media_file_id, caption=post_html or None, reply_markup=markup
+                )
             elif giveaway.media_file_id and giveaway.media_type == MediaType.VIDEO:
-                sent = await bot.send_video(chat.id, giveaway.media_file_id, caption=post_html or None, reply_markup=markup)
+                sent = await bot.send_video(
+                    resolved.chat_id, giveaway.media_file_id, caption=post_html or None, reply_markup=markup
+                )
             elif giveaway.media_file_id and giveaway.media_type == MediaType.ANIMATION:
-                sent = await bot.send_animation(chat.id, giveaway.media_file_id, caption=post_html or None, reply_markup=markup)
+                sent = await bot.send_animation(
+                    resolved.chat_id, giveaway.media_file_id, caption=post_html or None, reply_markup=markup
+                )
             else:
-                sent = await bot.send_message(chat.id, post_html, reply_markup=markup)
+                sent = await bot.send_message(
+                    resolved.chat_id, post_html, reply_markup=markup, disable_web_page_preview=True
+                )
         except Exception as exc:
-            return False, f"Ошибка публикации поста: {exc}"
+            return False, f"Ошибка публикации поста: {escape_html(str(exc))}"
 
-        giveaway.publish_channel_id = chat.id
-        giveaway.publish_message_id = sent.message_id
+        if not giveaway.publish_channel_id:
+            giveaway.publish_channel_id = resolved.chat_id
+            giveaway.publish_message_id = sent.message_id
+
+        session.add(
+            GiveawayPublication(
+                giveaway_id=giveaway.id,
+                channel_id=resolved.chat_id,
+                channel_title=resolved.title[:255],
+                message_id=sent.message_id,
+                published_by=published_by,
+            )
+        )
         await session.flush()
-        return True, f"Пост опубликован в канале «{escape_html(chat.title or str(chat.id))}»."
+        return True, f"Пост опубликован в канале «{escape_html(resolved.title)}»!"
 
     @staticmethod
     async def refresh_published_button(bot: Bot, session: AsyncSession, giveaway: Giveaway) -> bool:
-        if not giveaway.publish_channel_id or not giveaway.publish_message_id:
+        markup = await GiveawayService.build_channel_markup(bot, session, giveaway, include_counter=True)
+        pubs = await GiveawayService.list_publications(session, giveaway.id)
+
+        targets: list[tuple[int, int]] = [(p.channel_id, p.message_id) for p in pubs]
+        if giveaway.publish_channel_id and giveaway.publish_message_id:
+            main_pair = (giveaway.publish_channel_id, giveaway.publish_message_id)
+            if main_pair not in targets:
+                targets.append(main_pair)
+
+        if not targets:
             return False
-        markup = await GiveawayService._channel_markup(bot, session, giveaway)
-        try:
-            await bot.edit_message_reply_markup(
-                chat_id=giveaway.publish_channel_id,
-                message_id=giveaway.publish_message_id,
-                reply_markup=markup,
-            )
-            return True
-        except TelegramBadRequest as exc:
-            if "message is not modified" in str(exc).lower():
-                return True
-            logger.warning("Failed to refresh button for giveaway %s: %s", giveaway.id, exc)
-            return False
-        except Exception as exc:
-            logger.warning("Failed to refresh button for giveaway %s: %s", giveaway.id, exc)
-            return False
+
+        updated_any = False
+        for chat_id, msg_id in targets:
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    reply_markup=markup,
+                )
+                updated_any = True
+            except TelegramBadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    updated_any = True
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(min(exc.retry_after, 5))
+            except Exception as exc:
+                logger.warning("Failed to refresh button for giveaway %s in %s: %s", giveaway.id, chat_id, exc)
+        return updated_any
+
+    @staticmethod
+    def schedule_button_refresh(bot: Bot, giveaway_id: int) -> None:
+        existing = _REFRESH_TASKS.get(giveaway_id)
+        if existing and not existing.done():
+            return
+
+        async def _worker() -> None:
+            await asyncio.sleep(3.0)
+            try:
+                async with async_session_factory() as session:
+                    gw = await session.get(Giveaway, giveaway_id)
+                    if gw is not None:
+                        await GiveawayService.refresh_published_button(bot, session, gw)
+            except Exception as exc:
+                logger.warning("Debounced button refresh error for giveaway %s: %s", giveaway_id, exc)
+            finally:
+                _REFRESH_TASKS.pop(giveaway_id, None)
+
+        _REFRESH_TASKS[giveaway_id] = asyncio.create_task(_worker())
 
 
 class SponsorService:
@@ -555,10 +1010,16 @@ class SponsorService:
         session: AsyncSession,
         giveaway_id: int,
         only_active: bool = False,
+        include_pending: bool = True,
     ) -> list[GiveawaySponsor]:
         stmt = select(GiveawaySponsor).where(GiveawaySponsor.giveaway_id == giveaway_id)
         if only_active:
-            stmt = stmt.where(GiveawaySponsor.is_active.is_(True))
+            stmt = stmt.where(
+                GiveawaySponsor.is_active.is_(True),
+                GiveawaySponsor.pending_approval.is_(False),
+            )
+        elif not include_pending:
+            stmt = stmt.where(GiveawaySponsor.pending_approval.is_(False))
         stmt = stmt.order_by(GiveawaySponsor.position.asc(), GiveawaySponsor.id.asc())
         return list((await session.execute(stmt)).scalars().all())
 
@@ -569,40 +1030,46 @@ class SponsorService:
         giveaway_id: int,
         channel_ref: str | int,
         custom_link: Optional[str] = None,
+        added_by: Optional[int] = None,
+        via_invite: bool = False,
+        pending_approval: bool = False,
     ) -> tuple[Optional[GiveawaySponsor], str]:
-        try:
-            chat = await bot.get_chat(channel_ref)
-        except Exception as exc:
-            return None, f"Не удалось получить данные канала: {exc}"
+        resolved, err = await resolve_channel(bot, channel_ref, manual_invite_link=custom_link)
+        if err or resolved is None:
+            return None, err or "Не удалось получить данные канала."
 
-        me = await bot.get_me()
-        try:
-            member = await bot.get_chat_member(chat.id, me.id)
-            if member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
-                return None, "Добавьте бота администратором в канал-спонсор."
-        except Exception as exc:
-            return None, f"Бот не имеет доступа к каналу: {exc}"
+        if not resolved.bot_is_admin:
+            return None, (
+                f"Добавьте бота администратором в канал «{escape_html(resolved.title)}», "
+                "чтобы он мог проверять подписки."
+            )
+
+        await ChannelService.upsert_channel(
+            session=session,
+            channel_id=resolved.chat_id,
+            title=resolved.title,
+            username=resolved.username,
+            invite_link=resolved.invite_link,
+            bot_is_admin=True,
+            added_by=added_by,
+        )
 
         existing = await session.scalar(
             select(GiveawaySponsor).where(
                 GiveawaySponsor.giveaway_id == giveaway_id,
-                GiveawaySponsor.channel_id == chat.id,
+                GiveawaySponsor.channel_id == resolved.chat_id,
             )
         )
         if existing is not None:
-            return None, "Этот канал уже добавлен в спонсоры."
-
-        invite_link = custom_link
-        if not invite_link:
-            if chat.username:
-                invite_link = f"https://t.me/{chat.username}"
-            elif chat.invite_link:
-                invite_link = chat.invite_link
-            else:
-                try:
-                    invite_link = await bot.export_chat_invite_link(chat.id)
-                except Exception:
-                    invite_link = None
+            existing.channel_title = resolved.title[:255]
+            existing.channel_username = resolved.username
+            if resolved.invite_link:
+                existing.invite_link = resolved.invite_link
+            if not pending_approval:
+                existing.is_active = True
+                existing.pending_approval = False
+            await session.flush()
+            return existing, f"Спонсор «{escape_html(existing.channel_title)}» уже в списке (данные обновлены)."
 
         count = await session.scalar(
             select(func.count(GiveawaySponsor.id)).where(GiveawaySponsor.giveaway_id == giveaway_id)
@@ -610,11 +1077,14 @@ class SponsorService:
 
         sponsor = GiveawaySponsor(
             giveaway_id=giveaway_id,
-            channel_id=chat.id,
-            channel_username=chat.username,
-            channel_title=chat.title or str(chat.id),
-            invite_link=invite_link,
-            is_active=True,
+            channel_id=resolved.chat_id,
+            channel_username=resolved.username,
+            channel_title=resolved.title[:255],
+            invite_link=resolved.invite_link,
+            is_active=not pending_approval,
+            pending_approval=pending_approval,
+            via_invite=via_invite,
+            added_by=added_by,
             position=count,
         )
         session.add(sponsor)
@@ -622,22 +1092,77 @@ class SponsorService:
         return sponsor, f"Спонсор «{escape_html(sponsor.channel_title)}» добавлен."
 
     @staticmethod
+    async def approve_sponsor(session: AsyncSession, sponsor_id: int) -> Optional[GiveawaySponsor]:
+        sponsor = await session.get(GiveawaySponsor, sponsor_id)
+        if sponsor is None:
+            return None
+        sponsor.pending_approval = False
+        sponsor.is_active = True
+        await session.flush()
+        return sponsor
+
+    @staticmethod
     async def toggle_sponsor(session: AsyncSession, sponsor_id: int) -> Optional[GiveawaySponsor]:
         sponsor = await session.get(GiveawaySponsor, sponsor_id)
         if sponsor is None:
             return None
         sponsor.is_active = not sponsor.is_active
+        if sponsor.is_active:
+            sponsor.pending_approval = False
         await session.flush()
         return sponsor
 
     @staticmethod
-    async def delete_sponsor(session: AsyncSession, sponsor_id: int) -> bool:
+    async def delete_sponsor(session: AsyncSession, sponsor_id: int) -> Optional[GiveawaySponsor]:
         sponsor = await session.get(GiveawaySponsor, sponsor_id)
         if sponsor is None:
-            return False
+            return None
         await session.delete(sponsor)
         await session.flush()
-        return True
+        return sponsor
+
+    @staticmethod
+    async def save_sponsor_session(
+        session: AsyncSession,
+        user_id: int,
+        giveaway_id: int,
+        channel_id: Optional[int] = None,
+        channel_title: Optional[str] = None,
+        channel_username: Optional[str] = None,
+        invite_link: Optional[str] = None,
+    ) -> SponsorSession:
+        row = await session.get(SponsorSession, user_id)
+        if row is None:
+            row = SponsorSession(
+                user_id=user_id,
+                giveaway_id=giveaway_id,
+                pending_channel_id=channel_id,
+                pending_channel_title=channel_title,
+                pending_channel_username=channel_username,
+                pending_invite_link=invite_link,
+                created_at=utcnow(),
+            )
+            session.add(row)
+        else:
+            row.giveaway_id = giveaway_id
+            row.pending_channel_id = channel_id
+            row.pending_channel_title = channel_title
+            row.pending_channel_username = channel_username
+            row.pending_invite_link = invite_link
+            row.created_at = utcnow()
+        await session.flush()
+        return row
+
+    @staticmethod
+    async def get_sponsor_session(session: AsyncSession, user_id: int) -> Optional[SponsorSession]:
+        return await session.get(SponsorSession, user_id)
+
+    @staticmethod
+    async def clear_sponsor_session(session: AsyncSession, user_id: int) -> None:
+        row = await session.get(SponsorSession, user_id)
+        if row is not None:
+            await session.delete(row)
+            await session.flush()
 
 
 class SubscriptionService:
@@ -652,36 +1177,43 @@ class SubscriptionService:
         if not sponsors:
             return True, []
 
-        missing: list[GiveawaySponsor] = []
-        for sponsor in sponsors:
-            try:
-                member = await bot.get_chat_member(sponsor.channel_id, user_id)
-                is_sub = member.status in (
-                    ChatMemberStatus.MEMBER,
-                    ChatMemberStatus.ADMINISTRATOR,
-                    ChatMemberStatus.CREATOR,
-                ) or (
-                    member.status == ChatMemberStatus.RESTRICTED
-                    and bool(getattr(member, "is_member", False))
-                )
-                if not is_sub:
-                    missing.append(sponsor)
-            except (TelegramBadRequest, TelegramForbiddenError) as exc:
-                logger.warning("Subscription check failed for %s user %s: %s", sponsor.channel_id, user_id, exc)
-                missing.append(sponsor)
-            except TelegramRetryAfter as exc:
-                await asyncio.sleep(exc.retry_after)
+        sem = asyncio.Semaphore(5)
+
+        async def _check_one(sponsor: GiveawaySponsor) -> Optional[GiveawaySponsor]:
+            async with sem:
                 try:
                     member = await bot.get_chat_member(sponsor.channel_id, user_id)
-                    if member.status not in (
+                    is_sub = member.status in (
                         ChatMemberStatus.MEMBER,
                         ChatMemberStatus.ADMINISTRATOR,
                         ChatMemberStatus.CREATOR,
-                    ):
-                        missing.append(sponsor)
-                except Exception:
-                    missing.append(sponsor)
+                    ) or (
+                        member.status == ChatMemberStatus.RESTRICTED
+                        and bool(getattr(member, "is_member", False))
+                    )
+                    return None if is_sub else sponsor
+                except (TelegramBadRequest, TelegramForbiddenError) as exc:
+                    logger.warning("Subscription check failed for %s user %s: %s", sponsor.channel_id, user_id, exc)
+                    return sponsor
+                except TelegramRetryAfter as exc:
+                    await asyncio.sleep(min(exc.retry_after, 5))
+                    try:
+                        member = await bot.get_chat_member(sponsor.channel_id, user_id)
+                        if member.status in (
+                            ChatMemberStatus.MEMBER,
+                            ChatMemberStatus.ADMINISTRATOR,
+                            ChatMemberStatus.CREATOR,
+                        ):
+                            return None
+                    except Exception:
+                        pass
+                    return sponsor
+                except Exception as exc:
+                    logger.warning("Unexpected sub check error for %s user %s: %s", sponsor.channel_id, user_id, exc)
+                    return sponsor
 
+        results = await asyncio.gather(*(_check_one(sp) for sp in sponsors))
+        missing = [sp for sp in results if sp is not None]
         return len(missing) == 0, missing
 
 
@@ -846,6 +1378,16 @@ class ParticipantService:
                         confirmed_at=now,
                     )
                 )
+                if awarded > 0:
+                    await NotificationService.send_user_message(
+                        bot,
+                        session,
+                        valid_ref.user_id,
+                        f"🎯 По вашей ссылке в розыгрыш «<b>{escape_html(giveaway.title)}</b>» пришёл друг!\n"
+                        f"Начислено +{awarded} к шансам (всего: <b>{valid_ref.total_chances}</b>).",
+                        giveaway_id=giveaway.id,
+                        notification_type="referral_bonus",
+                    )
             elif reject_reason not in ("self_referral", "duplicate_referral"):
                 session.add(
                     Referral(
@@ -906,9 +1448,17 @@ class NotificationService:
         text_msg: str,
         giveaway_id: Optional[int] = None,
         notification_type: str = "generic",
+        reply_markup: Optional[InlineKeyboardMarkup] = None,
+        reply_to_message_id: Optional[int] = None,
     ) -> bool:
         try:
-            await bot.send_message(chat_id, text_msg)
+            await bot.send_message(
+                chat_id,
+                text_msg,
+                reply_markup=reply_markup,
+                reply_to_message_id=reply_to_message_id,
+                disable_web_page_preview=True,
+            )
             session.add(
                 NotificationLog(
                     giveaway_id=giveaway_id,
@@ -935,9 +1485,14 @@ class NotificationService:
             await session.flush()
             return False
         except TelegramRetryAfter as exc:
-            await asyncio.sleep(exc.retry_after)
+            await asyncio.sleep(min(exc.retry_after, 5))
             try:
-                await bot.send_message(chat_id, text_msg)
+                await bot.send_message(
+                    chat_id,
+                    text_msg,
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                )
                 session.add(
                     NotificationLog(
                         giveaway_id=giveaway_id,
@@ -993,6 +1548,40 @@ class NotificationService:
             await asyncio.sleep(0.05)
 
     @staticmethod
+    async def notify_admins_sponsor(
+        bot: Bot,
+        session: AsyncSession,
+        giveaway: Giveaway,
+        sponsor: GiveawaySponsor,
+        actor: Optional[User],
+        reply_markup: Optional[InlineKeyboardMarkup] = None,
+    ) -> None:
+        admins = await AdminService.list_admins(session)
+        header = "📩 <b>Заявка спонсора по ссылке</b>" if sponsor.pending_approval else "🤝 <b>Подключён спонсор по ссылке</b>"
+        ref_str = (
+            f"@{escape_html(sponsor.channel_username)}"
+            if sponsor.channel_username
+            else (escape_html(sponsor.invite_link) if sponsor.invite_link else f"<code>{sponsor.channel_id}</code>")
+        )
+        msg = (
+            f"{header}\n\n"
+            f"🎯 Розыгрыш: <b>#{giveaway.id} {escape_html(giveaway.title)}</b>\n"
+            f"📢 Канал: <b>{escape_html(sponsor.channel_title)}</b> ({ref_str})\n"
+            f"👤 От: {format_user_label(actor, sponsor.added_by)}"
+        )
+        for admin, _ in admins:
+            await NotificationService.send_user_message(
+                bot,
+                session,
+                admin.user_id,
+                msg,
+                giveaway_id=giveaway.id,
+                notification_type="admin_sponsor_invite",
+                reply_markup=reply_markup,
+            )
+            await asyncio.sleep(0.05)
+
+    @staticmethod
     async def notify_draw_results(
         bot: Bot,
         session: AsyncSession,
@@ -1027,24 +1616,49 @@ class NotificationService:
                     win.notified_at = utcnow()
                 await asyncio.sleep(0.05)
 
-        if notify_channel and giveaway.publish_channel_id:
-            header = (
-                f"🔄 <b>Повторные итоги розыгрыша</b>"
-                if is_reroll
-                else f"🏆 <b>Итоги розыгрыша</b>"
-            )
+        if notify_channel:
+            header = "🔄 <b>Повторные итоги розыгрыша</b>" if is_reroll else "🏆 <b>Итоги розыгрыша</b>"
             if winner_lines:
                 channel_text = f"{header}\n\n<b>Победители:</b>\n" + "\n".join(winner_lines)
             else:
                 channel_text = f"{header}\n\nПодходящих участников не нашлось."
-            await NotificationService.send_user_message(
-                bot,
-                session,
-                giveaway.publish_channel_id,
-                channel_text,
-                giveaway_id=giveaway.id,
-                notification_type="channel_results",
-            )
+
+            pubs = await GiveawayService.list_publications(session, giveaway.id)
+            sent_channels: set[int] = set()
+            for pub in pubs:
+                if pub.channel_id in sent_channels:
+                    continue
+                sent_channels.add(pub.channel_id)
+                ok = await NotificationService.send_user_message(
+                    bot,
+                    session,
+                    pub.channel_id,
+                    channel_text,
+                    giveaway_id=giveaway.id,
+                    notification_type="channel_results",
+                    reply_to_message_id=pub.message_id,
+                )
+                if not ok:
+                    await NotificationService.send_user_message(
+                        bot,
+                        session,
+                        pub.channel_id,
+                        channel_text,
+                        giveaway_id=giveaway.id,
+                        notification_type="channel_results",
+                    )
+                await asyncio.sleep(0.05)
+
+            if giveaway.publish_channel_id and giveaway.publish_channel_id not in sent_channels:
+                await NotificationService.send_user_message(
+                    bot,
+                    session,
+                    giveaway.publish_channel_id,
+                    channel_text,
+                    giveaway_id=giveaway.id,
+                    notification_type="channel_results",
+                    reply_to_message_id=giveaway.publish_message_id,
+                )
 
         await GiveawayService.refresh_published_button(bot, session, giveaway)
 
@@ -1065,6 +1679,54 @@ class NotificationService:
                 notification_type="admin_draw_summary",
             )
             await asyncio.sleep(0.05)
+
+    @staticmethod
+    async def broadcast_copy(bot: Bot, from_chat_id: int, message_id: int) -> tuple[int, int]:
+        async with async_session_factory() as session:
+            user_ids = list(
+                (
+                    await session.execute(
+                        select(User.id).where(
+                            User.is_banned.is_(False),
+                            User.is_bot_blocked.is_(False),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+        sent = 0
+        failed = 0
+        blocked_ids: list[int] = []
+
+        for uid in user_ids:
+            try:
+                await bot.copy_message(chat_id=uid, from_chat_id=from_chat_id, message_id=message_id)
+                sent += 1
+                await asyncio.sleep(0.05)
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(exc.retry_after + 0.5)
+                try:
+                    await bot.copy_message(chat_id=uid, from_chat_id=from_chat_id, message_id=message_id)
+                    sent += 1
+                except Exception:
+                    failed += 1
+            except TelegramForbiddenError:
+                failed += 1
+                blocked_ids.append(uid)
+            except Exception:
+                failed += 1
+
+        if blocked_ids:
+            async with async_session_factory() as session:
+                for uid in blocked_ids:
+                    usr = await session.get(User, uid)
+                    if usr is not None:
+                        usr.is_bot_blocked = True
+                await session.commit()
+
+        return sent, failed
 
 
 class WinnerService:
@@ -1246,6 +1908,9 @@ class StatisticsService:
             "stars_total": int(
                 await session.scalar(select(func.coalesce(func.sum(Donation.amount), 0))) or 0
             ),
+            "channels_total": await session.scalar(
+                select(func.count(BotChannel.channel_id)).where(BotChannel.bot_is_admin.is_(True))
+            ) or 0,
         }
 
     @staticmethod
@@ -1260,6 +1925,18 @@ class StatisticsService:
             select(func.count(GiveawaySponsor.id)).where(
                 GiveawaySponsor.giveaway_id == giveaway_id,
                 GiveawaySponsor.is_active.is_(True),
+                GiveawaySponsor.pending_approval.is_(False),
+            )
+        ) or 0
+        sponsors_pending = await session.scalar(
+            select(func.count(GiveawaySponsor.id)).where(
+                GiveawaySponsor.giveaway_id == giveaway_id,
+                GiveawaySponsor.pending_approval.is_(True),
+            )
+        ) or 0
+        publications_count = await session.scalar(
+            select(func.count(GiveawayPublication.id)).where(
+                GiveawayPublication.giveaway_id == giveaway_id
             )
         ) or 0
         refs_confirmed = await session.scalar(
@@ -1271,6 +1948,8 @@ class StatisticsService:
         return {
             "participants": participants_active,
             "sponsors": sponsors_count,
+            "sponsors_pending": sponsors_pending,
+            "publications": publications_count,
             "referrals": refs_confirmed,
         }
 
