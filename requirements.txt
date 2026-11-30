@@ -1,0 +1,7 @@
+aiogram3.13.1
+SQLAlchemy2.0.36
+aiosqlite0.20.0
+asyncpg0.30.0
+pydantic-settings2.6.1
+python-dotenv1.0.1
+tzdata==2024.2
